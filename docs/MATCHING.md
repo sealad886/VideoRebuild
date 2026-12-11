@@ -42,11 +42,14 @@ serve different owners without importing a narrower tier's negative result.
 Explicitly capped searches keep their scoped, incomplete-result semantics.
 
 Complete anchor locations are translated to possible group starts by subtracting
-their known relative offsets. The smallest posting list supplies seeds; other
-mandatory predicates must agree on the same source/base. Full framing, current
-range permissions and hashes still check survivors. This intersection applies
-only inside the supported contiguous-group model, not across independently
-movable groups. Cold whole-payload search indexes structural facts at known
+their known relative offsets. In uncapped deep search, an absent required length
+in the completed index rules out a movie before its extents are certified or associated.
+The job records the missing anchor and identifies its hit counts as coming from
+skipped association. The smallest posting list supplies seeds. SQLite checks the
+other mandatory postings at their shifted offsets on the same source and streams
+the survivors in seed order using bounded pages. Full framing, current range
+permissions, and hashes still check survivors within the contiguous-group model.
+Cold whole-payload search indexes structural facts at known
 `mdat` payload origins plus required first-video anchor offsets. Templates with
 the same offset share that parsing and match through expected sample lengths.
 This needs no new image sweep to find a contiguous match. Original-offset
@@ -70,18 +73,24 @@ of possible locations. Certificates only describe bytes in the base acquisition
 scope. Complete chunk geometry, current ownership and encoded-byte checks still
 apply when an extent uses a certified location.
 
-Within one association batch, extents with the same sample interpretation,
-relative offsets and ordered chunk spans share a physical hit domain. Assembly
-keeps exclusions local to the extent being pruned. Indexed groups that select
+Within one association batch, certified extents with the same sample interpretation,
+relative offsets and ordered chunk spans share a physical hit domain. For extents
+without certificates, association hashes the video bytes in the same bounded
+windows that check their full sample framing, preserving ordered chunk bytes.
+Assembly keeps exclusions local to the extent being pruned. Indexed groups that select
 one seed do not store rejected origins for deduplication because that seed's
 posting keys already translate to unique bases.
 
 Identical observed group content shares computation, while every physical witness
 remains available. Bounded sparse conflict/support propagation removes choices
-with no required pairwise support. If the derived graph or comparison budget is
-exhausted, it returns the unpruned domains. That fallback is a performance choice,
-not an incomplete recovery or absence conclusion. The existing assembler still
-enforces global non-overlap and can reassign earlier witnesses.
+with no required pairwise support. For bounded domains and content prefixes,
+groups must also be able to claim distinct physical byte slots. Candidates assigned
+to one slot share a physical byte, including across source aliases. A failed
+matching rules out the domain or prefix before the assembler tries permutations
+of the same locations. A successful matching still requires exact non-overlap
+checks. The assembler can reassign earlier witnesses and streams the full search
+when a pruning budget is exhausted. It coalesces touching physical ranges for
+these checks and keeps one occupied-range list for the active witness.
 
 Accepted publications contribute owner-labelled intervals to one shared physical
 index. Removing or changing an owner updates its records. Exempting one owner
@@ -137,6 +146,8 @@ prove linear parsing. Common signatures can still produce large candidate sets.
 Validation compares encoded bytes and feasible assignments against exhaustive
 small synthetic cases, including aliases, allocation gaps, short and multi-NAL
 samples, alternative witnesses, incomplete coverage, resumed searches, worker
-counts and dense ambiguity. Counters distinguish cache reuse, postings/probes,
-group checks, physical conflicts, parser reads and output work. Synthetic
-operation counts do not establish throughput or completeness on a live corpus.
+counts and dense ambiguity. Counters distinguish cache reuse, posting rejections,
+group checks, physical conflicts, parser reads and output work. The retained
+`posting_probes` counter counts individual Python lookups and is zero when SQLite
+performs the intersection. Synthetic operation counts do not establish
+throughput or completeness on a live corpus.

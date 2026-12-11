@@ -95,7 +95,7 @@ class DeepSearchPerformanceTests(unittest.TestCase):
             stat = source.stat()
             sources = {1: dict(path=str(source), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
                                dev=stat.st_dev, ino=stat.st_ino)}
-            def fingerprint(_group, mapping, _pool):
+            def fingerprint(_group, mapping, _pool, **_):
                 start = mapping[(1, 0)][1]
                 starts.append(start)
                 return str(start)

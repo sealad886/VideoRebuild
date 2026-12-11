@@ -35,6 +35,26 @@ def source_row(path, kind='file'):
 
 
 class StructuralIndexTests(unittest.TestCase):
+    def test_posting_intersection_pages_and_resumes_in_seed_order(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('CREATE TABLE locations(length INTEGER,sid INTEGER,start INTEGER,'
+                       'PRIMARY KEY(length,sid,start)) WITHOUT ROWID')
+            db.executemany('INSERT INTO locations VALUES(6,?,?)',
+                           ((sid, start) for sid in (1, 2) for start in range(0, 20000, 4)))
+            db.executemany('INSERT INTO locations VALUES(8,?,?)',
+                           [(1, 5), (1, 16405), (1, 16409), (2, 9), (2, 11)])
+            anchors = [(6, 8), (6, 4), (8, 13)]
+            heartbeats = []
+            with closing(structural_index.intersect_locations(
+                    db, anchors, heartbeat=lambda: heartbeats.append(True))) as matches:
+                self.assertEqual(next(matches), (1, 16400))
+                self.assertTrue(heartbeats)
+                self.assertEqual(list(matches), [(1, 16404), (2, 4)])
+            self.assertEqual(list(structural_index.intersect_locations(
+                db, anchors, after=(1, 16400))), [(1, 16404), (2, 4)])
+            self.assertEqual(list(structural_index.intersect_locations(
+                db, [(8, 13)], after=(1, 16405))), [(1, 16409), (2, 9), (2, 11)])
+
     def test_worker_count_change_resumes_completed_job_with_live_proof_checks(self):
         from videorebuild.bmff import make_box
         with tempfile.TemporaryDirectory() as directory:

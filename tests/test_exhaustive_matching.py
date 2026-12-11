@@ -89,7 +89,7 @@ class ExhaustiveMatchingTests(unittest.TestCase):
                 with ReaderPool(sources) as pool, \
                         patch.object(engine, 'groups_for', return_value=[group]), \
                         patch.object(engine, 'check_samples', return_value=True), \
-                        patch.object(engine, '_group_hash', side_effect=lambda g, m, p: str(m[(0, 0)][1])), \
+                        patch.object(engine, '_group_hash', side_effect=lambda g, m, p, **_: str(m[(0, 0)][1])), \
                         patch.object(engine, 'attempt', return_value={'status': 'rejected', 'content_evaluated': True}) as attempted, \
                         patch.object(engine, 'finish') as finished:
                     engine.deep_search(SimpleNamespace(root=Path(directory)), [movie], pool, {}, options, 'test')

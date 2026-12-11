@@ -1,4 +1,6 @@
-"""Deep-search location multiplicity and ambiguity, using structural fixtures."""
+"""Deep-search location multiplicity and coverage, using structural fixtures."""
+from contextlib import contextmanager
+from dataclasses import replace
 import hashlib
 from itertools import product
 from pathlib import Path
@@ -7,9 +9,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from videorebuild import engine
+from videorebuild import engine, structural_index
 from videorebuild.bmff import make_box, parse_movie
-from videorebuild.storage import Case, ReaderPool
+from videorebuild.sample_certificates import SampleCertificates
+from videorebuild.storage import Case, ReaderPool, SafetyError, scan_logical
 
 
 def structural_movie(offsets, sizes):
@@ -96,6 +99,92 @@ class DeepWitnessTests(unittest.TestCase):
         self.assertEqual(self.last_attempt_count, 1)
         self.assertEqual(job['detail']['tested_assemblies'], 1)
         self.assertLess(job['detail']['partial_assignments_checked'], 500)
+
+    def test_unrelated_copies_and_aliases_cannot_fill_a_physical_shortage(self):
+        token = b'\0\0\0\x04\x65ABC'
+        other = b'\0\0\0\x07\x65DEFGHI'
+        data = (token + b'Z' * 8) * 3 + (other + b'Z' * 8) * 2
+        job, candidates = self.recover(data, [8] * 4 + [11], reverse_sources=True)
+        self.assertEqual(job['status'], 'unresolved')
+        self.assertEqual(candidates, set())
+        self.assertEqual(job['detail']['hit_counts'], [6] * 4 + [4])
+        self.assertEqual(job['detail']['partial_assignments_checked'], 0)
+        self.assertEqual(job['detail']['constraint_capacity_rejections'], 1)
+
+    def test_insufficient_copies_of_one_fingerprint_keep_other_content_choices(self):
+        repeated = b'\0\0\0\x04\x65ABC'
+        alternative = b'\0\0\0\x04\x65DEF'
+        data = (repeated + b'Z' * 8) * 4 + alternative
+        expected = feasible_payloads(data, [range(0, 65, 16)] * 5, [8] * 5)
+        self.assertEqual(len(expected), 5)
+        job, candidates = self.recover(data, [8] * 5)
+        self.assertEqual(job['status'], 'ambiguous')
+        self.assertEqual(candidates, expected)
+        self.assertEqual(self.last_attempt_count, 5)
+        self.assertGreater(job['detail']['constraint_capacity_rejections'], 0)
+
+    def test_absent_required_anchor_skips_other_extents_but_preserves_shared_hits(self):
+        token = b'\0\0\0\x04\x65ABC'
+        missing = structural_movie([100, 200], [8, 11])
+        limited = structural_movie([300, 400], [8, 11])
+        viable = structural_movie([500], [8])
+        prepared = set()
+        original_prepare = SampleCertificates.prepare
+
+        def prepare(cache, profiles, task):
+            prepared.update(profiles)
+            return original_prepare(cache, profiles, task)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'tokens.bin'
+            source.write_bytes(token + b'Z'*8 + token)
+            with Case(root / 'case') as case:
+                scan_logical(case, case.register_source(source))
+                with ReaderPool(case.sources()) as pool, patch.object(
+                        engine, '_group_hash', wraps=engine._group_hash) as hashed, patch.object(
+                        SampleCertificates, 'prepare', prepare):
+                    engine.deep_search(case, [missing, limited, viable], pool, {},
+                                       engine.Options(deep=True, reconstruct_only=True),
+                                       'missing-anchor', incomplete={limited.digest})
+                self.assertEqual([call.args[0].movie.digest for call in hashed.call_args_list],
+                                 [viable.digest, viable.digest])
+                self.assertEqual(prepared, {(4, b'avc1', 4)})
+                for movie, status in ((missing, 'unresolved'), (limited, 'search_limited')):
+                    job = case.job('ordinary', movie.digest)
+                    self.assertEqual(job['status'], status)
+                    self.assertTrue(job['detail']['association_skipped'])
+                    self.assertEqual(job['detail']['missing_required_anchor'],
+                                     dict(extent=1, sample_bytes=11, relative_offset=0))
+                job = case.job('ordinary', viable.digest)
+                self.assertEqual(job['status'], 'reconstructed')
+                self.assertEqual(job['detail']['candidates'][0]['media_sha256'],
+                                 hashlib.sha256(token).hexdigest())
+
+    def test_missing_anchor_rechecks_pinned_source_before_publishing_negative(self):
+        token = b'\0\0\0\x04\x65ABC'
+        template = structural_movie([100], [8])
+        video = replace(template.chunks[0], sizes=(8, 11))
+        track = replace(template.tracks[0], chunks=(video,), sample_count=2)
+        movie = replace(template, chunks=(video,), tracks=(track,))
+        original = structural_index.postings
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'token.bin'
+            source.write_bytes(token)
+
+            @contextmanager
+            def changed_source(*args, **kwargs):
+                with original(*args, **kwargs) as result:
+                    source.write_bytes(token + b'Z')
+                    yield result
+
+            with Case(root / 'case') as case:
+                scan_logical(case, case.register_source(source))
+                with ReaderPool(case.sources()) as pool, patch.object(
+                        structural_index, 'postings', changed_source), self.assertRaises(SafetyError):
+                    engine.deep_search(case, [movie], pool, {}, engine.Options(deep=True), 'changed-source')
+                self.assertIsNone(case.job('ordinary', movie.digest))
 
     def test_equal_content_locations_do_not_hide_byte_distinct_alternative(self):
         nested = b'\0\0\0\x04\x65BBB'

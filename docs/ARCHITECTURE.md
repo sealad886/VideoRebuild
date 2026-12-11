@@ -78,8 +78,8 @@ Extent-group capacity and a 32 MiB metadata budget schedule bounded batches inst
 
 Accepted reference bookkeeping uses a shared owner-labelled physical interval index. Overlapping claims remain distinct, so exempting an output's own owner cannot expose another owner's claim. Changed owners update only their intervals and normalized `candidate_references` rows. The former derived `candidate_tiers` JSON is backed up locally in `settings` before conversion. Startup rebuilds derived references from verified publications rather than trusting cached rows. The exclusive case writer names the changed job during publication refresh, avoiding repeated scans of empty catalogue jobs; accepted publications and sources still receive fresh integrity checks. A full refresh discovers every job change.
 
-Certified groups in uncapped indexed deep association also checkpoint exact
-checked locations and all matching physical hits in
+Uncapped indexed deep association checkpoints exact checked locations and all
+matching physical hits for certified and uncertified extents in
 `work/association-checkpoint.sqlite3`. Transactions commit hits and their
 source/location cursor together after 60 seconds, 250,000 new matching hit rows,
 or association completion. The interval is configurable without changing
@@ -91,8 +91,8 @@ uniqueness. Assembly can reuse complete association coverage after interruption,
 while final reader, physical-witness and validation checks remain authoritative.
 Per-group fingerprint aggregation and physical choices stream through their
 backing database indexes; group-specific pruning remains an ephemeral overlay.
-Completed batches retire their checkpoint data. Explicit finite budgets and raw
-nomination paths retain their existing semantics. See [RESUMABILITY.md](RESUMABILITY.md)
+Completed batches retire their checkpoint data. Explicit finite budgets retain
+the existing nomination and retry behavior. See [RESUMABILITY.md](RESUMABILITY.md)
 for operator guidance and invalidation boundaries.
 
 Each newly accepted output has an atomic JSON sidecar containing `ordered_fragments`: ordered output ranges, hashes, source logical ranges, bound physical extents and identities, plus track/chunk or fragment sequence information where available. Generated ordinary container bytes are distinguished from copied media. Existing publications are backfilled from verified retained chunk/fragment proof and bounded reads of their existing outputs; unavailable historical proof is explicitly flagged, never fabricated. A later narrower search preserves prior publication files and exposes them separately as historical outputs.

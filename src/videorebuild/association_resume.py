@@ -1,4 +1,4 @@
-"""Atomic, scope-qualified checkpoints for certified deep associations.
+"""Atomic, scope-qualified checkpoints for indexed deep associations.
 
 Only completed association pages are durable. Assembly pruning is an ephemeral
 overlay; it never removes a physical witness from this checkpoint.
@@ -12,8 +12,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .sample_certificates import (CERTIFICATE_REVISION, SampleCertificates,
-                                  require_search_space, search_disk_full)
+from .sample_certificates import CERTIFICATE_REVISION, require_search_space, search_disk_full
 from .storage import ReaderPool, SafetyError, json_text
 from .structural_index import _scope_identity
 from .validate import VALIDATION_REVISION
@@ -62,6 +61,22 @@ def association_geometry(group, profile, relative):
 
 def domain_key(group, profile, relative):
     return hashlib.sha256(json_text(association_geometry(group, profile, relative)).encode()).hexdigest()
+
+
+def raw_domain_key(group, ordered_anchors):
+    """Bind the raw cursor to its seed, mandatory anchors, and full extent predicate."""
+    digest = hashlib.sha256(json_text(['raw', group.key, ordered_anchors, group.span]).encode())
+    for chunk in group.chunks:
+        track = group.movie.tracks[chunk.track]
+        bounds = chunk.offset-group.start, chunk.size
+        if track.handler != b'vide':
+            digest.update(json_text(bounds).encode())
+            continue
+        digest.update(json_text((*bounds, track.codec.hex(), track.nal_length, len(chunk.sizes))).encode())
+        # A single chunk can contain millions of sample sizes.
+        for start in range(0, len(chunk.sizes), 4096):
+            digest.update(json_text(chunk.sizes[start:start+4096]).encode())
+    return digest.hexdigest()
 
 
 class AssociationCheckpoint:
@@ -221,10 +236,9 @@ class AssociationCheckpoint:
 
 
 @contextmanager
-def association_checkpoint(case, pool, run_key, certificates):
+def association_checkpoint(case, pool, run_key):
     base = getattr(pool, 'discovery_pool', pool)
-    # Synthetic unsupported readers/certificates retain the uncached oracle.
-    if not isinstance(certificates, SampleCertificates) or not isinstance(base, ReaderPool):
+    if not isinstance(base, ReaderPool):
         yield None
         return
     checkpoint = None

@@ -1,6 +1,7 @@
 """Association I/O changes must retain every unpruned physical witness."""
 from contextlib import contextmanager
 from collections import defaultdict
+from dataclasses import replace
 import hashlib
 from pathlib import Path
 import tempfile
@@ -115,6 +116,56 @@ def exhaustive_hits(movies, pool, data_by_source):
 
 
 class AssociationIOParityTests(unittest.TestCase):
+    def test_raw_group_hash_reuses_full_validation_windows(self):
+        sample = (1019).to_bytes(4, 'big') + b'\x65' + b'A'*1018
+        samples = 4102
+        valid = sample*samples
+        raw = b'abcZZ'+valid+b'YYpq'
+        template = movie_with_audio('raw overlap', 0, gap=2)
+        before, video, after = template.chunks
+        video = Chunk(video.track, video.index, video.offset, (len(sample),)*samples, 0)
+        after = Chunk(after.track, after.index, len(raw)-2, after.sizes, 1)
+        tracks = (replace(template.tracks[0], chunks=(video,)),
+                  replace(template.tracks[1], chunks=(before, after)))
+        movie = replace(template, tracks=tracks, chunks=(before, video, after))
+        group, = engine.groups_for(movie)
+        expected = hashlib.sha256(b'abc'+valid+b'pq').hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/'source.bin'
+            bad = root/'bad.bin'
+            source.write_bytes(raw)
+            bad_offset = video.offset+4000*len(sample)+4
+            bad.write_bytes(raw[:bad_offset]+b'\xe5'+raw[bad_offset+1:])
+            with Case(root/'case') as case:
+                sid, bad_sid = (case.register_source(path) for path in (source, bad))
+                for source_id in (sid, bad_sid):
+                    scan_logical(case, source_id)
+                with ReaderPool(case.sources()) as pool, patch.object(pool, 'read', wraps=pool.read) as read:
+                    mapping = group.mapping(sid, 0)
+                    self.assertTrue(engine.check_samples(movie, mapping, pool, chunks=group.chunks))
+                    self.assertEqual(ordered_group_hash(group, mapping, pool), expected)
+                    separate_bytes = sum(call.args[2] for call in read.call_args_list)
+                    read.reset_mock()
+                    self.assertEqual(engine._group_hash(group, mapping, pool, validate=True), expected)
+                    self.assertEqual(separate_bytes-sum(call.args[2] for call in read.call_args_list), len(valid))
+                    video_reads = read.call_args_list[1:-1]
+                    self.assertEqual(len(video_reads), 2)
+                    self.assertGreater(video_reads[0].args[1]+video_reads[0].args[2], video_reads[1].args[1])
+                    bad_mapping = group.mapping(bad_sid, 0)
+                    self.assertTrue(engine.check_samples(movie, bad_mapping, pool, quick=True, chunks=group.chunks))
+                    self.assertIsNone(engine._group_hash(group, bad_mapping, pool, validate=True))
+                    video_key = video.track, video.index
+                    self.assertIsNone(engine._group_hash(
+                        group, {**mapping, video_key: (sid, len(raw))}, pool, validate=True))
+                    audio_key = after.track, after.index
+                    with self.assertRaises(FormatError):
+                        engine._group_hash(group, {**mapping, audio_key: (sid, len(raw))}, pool, validate=True)
+                    with source.open('ab') as handle:
+                        handle.write(b'X')
+                    with self.assertRaises(SafetyError):
+                        engine._group_hash(group, mapping, pool, validate=True)
+
     def test_hash_respects_logical_mapping_rescue_and_allocation_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

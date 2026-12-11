@@ -1,5 +1,6 @@
 """A bounded footprint cache must retain hot choices without changing witnesses."""
 from collections import OrderedDict
+from contextlib import closing
 from itertools import product
 import sqlite3
 from types import SimpleNamespace
@@ -57,6 +58,22 @@ class AssemblyFootprintTests(unittest.TestCase):
         with self.assertRaises(SafetyError):
             tuple(engine._group_physical_ranges(group, (1, 0), pool, cache))
 
+    def test_touching_aliased_pieces_keep_gaps_and_reused_bytes_visible(self):
+        chunks = [Chunk(0, 0, 0, (8,), 0), Chunk(0, 1, 8, (8,), 1)]
+        group = SimpleNamespace(key=('fixture', 0), chunks=chunks, start=0)
+        mapped = {0: [(1, 4), (2, 8)], 8: [(2, 16), (1, 18)],
+                  16: [(1, 4), (2, 8)], 24: [(2, 16), (1, 20)]}
+        pool = SimpleNamespace(check=lambda sid: None, physical_key=lambda sid: (1, 1),
+                               provenance=lambda sid, off, size: [
+                                   dict(source_id=source, source_offset=start, length=4)
+                                   for source, start in mapped[off]])
+        self.assertEqual(engine._group_physical_ranges(group, (1, 0), pool),
+                         ((1, 1, 4, 12), (1, 1, 16, 20), (1, 1, 18, 22)))
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('CREATE TABLE hits(movie,g,fingerprint,sid,start)')
+            db.executemany("INSERT INTO hits VALUES('fixture',0,'one',1,?)", [(0,), (16,)])
+            self.assertEqual(list(engine._assemblies(db, [group], pool)), [((1, 16),)])
+
     def test_large_domains_preserve_all_physical_alias_witnesses(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
@@ -70,12 +87,12 @@ class AssemblyFootprintTests(unittest.TestCase):
                            (('fixture', index, str(index), sid, start) for sid, start in domain))
         pool = SimpleNamespace(check=lambda sid: None, physical_key=lambda sid: (1, 1),
                                provenance=lambda sid, start, size: [dict(source_id=sid, source_offset=start, length=size)])
-        expected = {assignment for assignment in product(*choices)
-                    if assignment[0][1]+8 <= assignment[1][1] or assignment[1][1]+8 <= assignment[0][1]}
+        expected = [assignment for assignment in product(*choices)
+                    if assignment[0][1]+8 <= assignment[1][1] or assignment[1][1]+8 <= assignment[0][1]]
         stats = dict(partial_assignments_checked=0, partial_assignments_rejected=0,
                      content_prefixes_checked=0, content_prefixes_rejected=0, content_tuples_considered=0)
         with phase('test') as task:
             contents = engine._content_assemblies(db, groups, pool, stats, task)
-            self.assertEqual(set(next(contents)), expected)
+            self.assertEqual(list(next(contents)), expected)
             self.assertEqual(list(contents), [])
         self.assertTrue(stats['constraint_skipped_large_domains'])
