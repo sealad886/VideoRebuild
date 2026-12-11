@@ -12,9 +12,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_association_io_parity import TOKEN, exhaustive_hits, movie_with_audio
+from test_association_io_parity import DECOY, TOKEN, exhaustive_hits, movie_with_audio
 from videorebuild import engine
 from videorebuild import association_resume
+from videorebuild.bmff import Chunk, Movie, Track
 from videorebuild.candidate_tiers import CandidateTiers
 from videorebuild.ranges import AllocationScope
 from videorebuild.storage import Case, ReaderPool, SafetyError, file_sha256, scan_logical, write_json
@@ -62,6 +63,90 @@ class AssociationResumeTests(unittest.TestCase):
 
     def expected(self, movies, pool):
         return [row[:5] for row in exhaustive_hits(movies, pool, {self.sid: self.data})]
+
+    def raw_movie(self, *, second_size=len(TOKEN), audio_offset=None):
+        video = Chunk(0, 0, 0, (len(TOKEN), second_size), 0)
+        if audio_offset is None:
+            audio_offset = video.size
+        audio = Chunk(1, 0, audio_offset, (2,), 0)
+        tracks = (Track(0, 1, b'vide', b'avc1', 4, 2, 1000, 2, (video,), 'video'),
+                  Track(1, 2, b'soun', b'mp4a', 0, 1, 1000, 1, (audio,), 'audio'))
+        return Movie(b'', tracks, (video, audio), 'raw-extent')
+
+    def raw_source(self, data):
+        self.source = self.root/'raw.bin'
+        self.source.write_bytes(data)
+        self.data = data
+        self.case_path = self.root/'raw-case'
+        with Case(self.case_path) as case:
+            self.sid = case.register_source(self.source, 'image')
+            scan_logical(case, self.sid)
+
+    def test_raw_interrupt_resumes_intersected_associations_and_exact_hits(self):
+        second = b'\0\0\0\x05\x65ABCD'
+        decoys = TOKEN+b'X'*12+TOKEN+b'X'*12+second+b'X'*12
+        block = decoys+TOKEN+second+b'pqZZZ'
+        self.raw_source(block*12)
+        movies = [self.raw_movie(second_size=len(second))]
+        video_start = len(decoys)
+        original = engine._group_hash
+        visited = []
+
+        def fingerprint(group, mapping, pool, **kwargs):
+            if len(visited) == 5:
+                raise KeyboardInterrupt
+            visited.append(mapping[(0, 0)][1])
+            return original(group, mapping, pool, **kwargs)
+
+        with self.opened() as (case, pool), patch.object(engine, '_group_hash', fingerprint), \
+                patch.object(association_resume, 'MAX_PENDING_HITS', 4):
+            with self.assertRaises(KeyboardInterrupt):
+                self.associate(case, pool, movies)
+            self.assertIsNone(case.job('ordinary', movies[0].digest))
+        self.assertEqual(visited, [n*len(block)+video_start for n in range(5)])
+        path = self.case_path/'work'/'association-checkpoint.sqlite3'
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute('SELECT sid,start,processed,complete FROM progress').fetchall(),
+                             [(self.sid, 3*len(block)+video_start+len(TOKEN), 4, 0)])
+        with self.opened() as (case, pool), patch.object(engine, '_group_hash', wraps=original) as hashed:
+            self.assertEqual(self.associate(case, pool, movies), self.expected(movies, pool))
+            self.assertEqual([call.args[1][(0, 0)][1] for call in hashed.call_args_list],
+                             [n*len(block)+video_start for n in range(4, 12)])
+            job = case.job('ordinary', movies[0].digest)
+            self.assertEqual(job['detail']['anchor_associations'], 12)
+            self.assertEqual(job['detail']['anchor_checks'], 12)
+            self.assertEqual(job['detail']['posting_rejections'], 12)
+            self.assertFalse(job['detail']['search_limited'])
+
+    def test_completed_raw_zero_hit_extent_skips_posting_replay(self):
+        self.raw_source((TOKEN+DECOY+b'pqZZZ')*12)
+        movies = [self.raw_movie()]
+        with self.opened() as (case, pool), patch.object(engine, 'finish', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.associate(case, pool, movies)
+        checkpoint = self.case_path/'work'/'association-checkpoint.sqlite3'
+        with closing(sqlite3.connect(checkpoint)) as db:
+            self.assertEqual(db.execute('SELECT processed,hits,complete FROM progress').fetchall(), [(12, 0, 1)])
+        with self.opened() as (case, pool), patch.object(
+                association_resume.AssociationCheckpoint, 'advance', side_effect=AssertionError('replayed raw extent')):
+            self.assertEqual(self.associate(case, pool, movies), [])
+            self.assertFalse(case.job('ordinary', movies[0].digest)['detail']['search_limited'])
+        self.assertFalse(checkpoint.exists())
+
+    def test_completed_raw_geometry_and_scope_changes_recompute(self):
+        block = TOKEN+TOKEN+b'pqZZZ'
+        self.raw_source(block*12)
+        with self.opened() as (case, pool):
+            original = self.associate(case, pool, [self.raw_movie()], retain=True)
+            changed = [self.raw_movie(audio_offset=17)]
+            new = self.associate(case, pool, changed, retain=True)
+            self.assertEqual(new, self.expected(changed, pool))
+            self.assertNotEqual(new, original)
+        allocation = AllocationScope({self.sid: ((len(block), len(self.data)-len(block)),)}, 'raw-allocation')
+        with self.opened(allocation_scope=allocation) as (case, pool):
+            restricted = self.associate(case, pool, changed)
+            self.assertEqual(restricted, self.expected(changed, pool))
+            self.assertEqual(len(restricted), len(new)-1)
 
     def test_graceful_interrupt_resumes_exact_hits_without_rehashing_saved_prefix(self):
         original = engine._group_hash

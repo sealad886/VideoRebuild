@@ -26,8 +26,8 @@ exit before starting another writer for the same case. The presence of a
   search. Completed deep jobs are skipped on an interrupted pass.
 - Structural sample postings under `work/structural-index` retain completed
   discovery, including sources with no usable locations.
-- Certified groups in uncapped indexed deep association retain committed
-  checked locations and every matching physical location in
+- Groups in uncapped indexed deep association retain committed checked locations
+  and every matching physical location in
   `work/association-checkpoint.sqlite3`.
   Restarting can continue an unfinished association scan instead of hashing
   every earlier location again.
@@ -60,10 +60,12 @@ Interruption can repeat work since the last committed transaction; one slow
 association can extend the normal interval. In-progress hits are rolled back
 with their cursor rather than being saved as complete work.
 
-Association checkpoints apply to certified groups in exhaustive indexed deep
-search. Groups without a structural certificate, explicit finite search limits
-and raw nomination paths retain their existing retry behavior; an unfinished
-bounded search is not promoted to exhaustive coverage.
+For uncertified groups, the checkpoint cursor follows the rarest anchor's
+ordered postings that satisfy all mandatory offsets. The saved geometry includes
+the selected anchor, required offsets, and full sample layout. Resuming can
+repeat index work after the last saved association, including postings rejected
+by the intersection. Explicitly capped searches retain their own retry and
+incomplete-coverage semantics.
 
 ## When work must repeat
 

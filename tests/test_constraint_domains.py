@@ -3,7 +3,7 @@ import itertools
 import random
 import unittest
 
-from videorebuild.constraints import prune_domains
+from videorebuild.constraints import has_distinct_witness_slots, prune_domains
 
 
 def entry(key, start, end, *, device=1, inode=1):
@@ -47,12 +47,18 @@ class ConstraintDomainsTests(unittest.TestCase):
         self.assertGreaterEqual(stats['constraint_removed'], 2)
 
     def test_pairwise_consistency_does_not_claim_global_feasibility(self):
-        domains = [[entry((group, slot), slot * 4, slot * 4 + 4)
+        domains = [[entry((group, slot), slot * 8 + group, slot * 8 + group + 4)
                     for slot in range(2)] for group in range(3)]
         pruned, stats = prune_domains(domains)
         self.assertEqual(pruned, domains)
         self.assertEqual(feasible(pruned), set())
         self.assertTrue(stats['constraint_complete'])
+        self.assertFalse(has_distinct_witness_slots((parts for _, parts in domain) for domain in pruned))
+
+    def test_slot_matching_can_move_an_earlier_group(self):
+        domains = [[((1, 1, slot * 4, slot * 4 + 4),) for slot in choices]
+                   for choices in ((0, 1), (0, 2), (0, 2))]
+        self.assertTrue(has_distinct_witness_slots(domains))
 
     def test_resource_limit_falls_back_without_partial_exclusion(self):
         domains = [[entry('a', 0, 8)], [entry('b', 0, 8)], [entry('c', 0, 8)]]
@@ -92,7 +98,10 @@ class ConstraintDomainsTests(unittest.TestCase):
                                         start + rng.randrange(1, 5), inode=rng.randrange(1, 3)))
                 domains.append(domain)
             pruned, _ = prune_domains(domains)
-            self.assertEqual(feasible(pruned), feasible(domains))
+            expected = feasible(domains)
+            self.assertEqual(feasible(pruned), expected)
+            if expected:
+                self.assertTrue(has_distinct_witness_slots((parts for _, parts in domain) for domain in pruned))
 
 
 if __name__ == '__main__':

@@ -11,7 +11,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Mapping as MappingView
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import hashlib
 from itertools import islice
@@ -29,9 +29,10 @@ import time
 from typing import Iterable
 
 from . import __version__, _native, nal_search
-from .association_resume import association_checkpoint, association_geometry, domain_key
+from .association_resume import association_checkpoint, association_geometry, domain_key, raw_domain_key
 from .artifacts import ensure_generated_file, safe_case_path
 from .bmff import Chunk, FormatError, Movie, iter_sample_nals, make_box, parse_movie, rewrite_offsets, valid_sample
+from .constraints import has_distinct_witness_slots, prune_domains
 from .sample_certificates import Profile, SUPPORTED_CODECS, require_search_space, sample_certificates, search_disk_full
 from .storage import Case, ReaderPool, SafetyError, file_sha256, json_text, write_json
 from .validate import VALIDATION_REVISION, doctor, validate
@@ -41,6 +42,7 @@ LOG = logging.getLogger(__name__)
 FTYP = make_box(b'ftyp', b'isom' + struct.pack('>I', 512) + b'isomiso6')
 Mapping = MappingView[tuple[int, int], tuple[int, int]]
 MAX_DEEP_METADATA = 32 * 1024 * 1024
+MAX_CONSTRAINT_CHOICES = 4096
 MATCHING_REVISION = 5
 
 
@@ -167,6 +169,27 @@ def validate_ranges(movie: Movie, mapping: Mapping, pool: ReaderPool) -> None:
             raise FormatError('physical source bytes reused or overlapped')
 
 
+def _validate_chunk(chunk: Chunk, track, pool: ReaderPool, sid: int, base: int, *,
+                    update=None, hash_bytes=None) -> bool:
+    validator = _native.SampleValidator(chunk.sizes, track.codec, track.nal_length)
+    index, off = 0, base
+    chunk_end = base+chunk.size
+    while index < len(chunk.sizes):
+        size = min(max(chunk.sizes[index], 4*1024*1024), chunk_end-off)
+        raw = pool.read(sid, off, size)
+        count, consumed, valid = validator.validate_window(raw)
+        index += count
+        if update is not None:
+            update(index)
+        if not valid or not count:
+            return False
+        if hash_bytes is not None:
+            # A partial sample at the end of this window is read again.
+            hash_bytes(memoryview(raw)[:consumed])
+        off += consumed
+    return True
+
+
 def check_samples(movie: Movie, mapping: Mapping, pool: ReaderPool, quick: bool = False,
                   chunks: Iterable[Chunk] | None = None, *, unavailable_raises: bool = False) -> bool:
     """Check AVC/HEVC access-unit framing against *metadata* sample boundaries."""
@@ -186,48 +209,27 @@ def check_samples(movie: Movie, mapping: Mapping, pool: ReaderPool, quick: bool 
         for chunk in selected:
             t = movie.tracks[chunk.track]
             sid, base = mapping[(chunk.track, chunk.index)]
-            if quick:
-                relative_ranges = (plan.quick_samples[(chunk.track, chunk.index)]
-                                   if plan is not None else _quick_sample_ranges(chunk))
-                for offset, size in relative_ranges:
-                    try:
+            try:
+                if quick:
+                    relative_ranges = (plan.quick_samples[(chunk.track, chunk.index)]
+                                       if plan is not None else _quick_sample_ranges(chunk))
+                    for offset, size in relative_ranges:
                         raw = pool.read(sid, base+offset, size)
-                    except FormatError:
-                        if unavailable_raises:
-                            raise
-                        if task is not None:
-                            task.outcome('failed', detail='sample bytes unavailable')
-                        return False
-                    checked += 1
-                    if not valid_sample(raw, t.codec, t.nal_length):
-                        if task is not None:
-                            task.update(checked)
-                            task.outcome('failed', detail='sample boundaries do not match')
-                        return False
-            else:
-                validator = _native.SampleValidator(chunk.sizes, t.codec, t.nal_length)
-                index, off = 0, base
-                chunk_end = base+chunk.size
-                while index < len(chunk.sizes):
-                    size = min(max(chunk.sizes[index], 4*1024*1024), chunk_end-off)
-                    try:
-                        raw = pool.read(sid, off, size)
-                    except FormatError:
-                        if unavailable_raises:
-                            raise
-                        if task is not None:
-                            task.outcome('failed', detail='sample bytes unavailable')
-                        return False
-                    count, consumed, valid = validator.validate_window(raw)
-                    checked += count
-                    if task is not None:
-                        task.update(checked)
-                    if not valid or not count:
+                        if not valid_sample(raw, t.codec, t.nal_length):
+                            return False
+                else:
+                    update = (lambda count: task.update(checked+count)) if task is not None else None
+                    if not _validate_chunk(chunk, t, pool, sid, base, update=update):
                         if task is not None:
                             task.outcome('failed', detail='sample boundaries do not match')
                         return False
-                    index += count
-                    off += consumed
+                    checked += len(chunk.sizes)
+            except FormatError:
+                if unavailable_raises:
+                    raise
+                if task is not None:
+                    task.outcome('failed', detail='sample bytes unavailable')
+                return False
             # Cached bytes still require the source-identity gate after validation.
             pool.check(sid)
         if task is not None:
@@ -1110,10 +1112,19 @@ def groups_for(movie: Movie) -> list[Group]:
             for i, cs in enumerate(groups)]
 
 
-def _group_hash(group: Group, mapping: Mapping, pool: ReaderPool, *, read_cache=None) -> str:
+def _group_hash(group: Group, mapping: Mapping, pool: ReaderPool, *, read_cache=None,
+                validate: bool = False) -> str | None:
     h = hashlib.sha256()
     for c in group.chunks:
         sid, off = mapping[(c.track, c.index)]
+        if validate and (track := group.movie.tracks[c.track]).handler == b'vide':
+            try:
+                if not _validate_chunk(c, track, pool, sid, off, hash_bytes=h.update):
+                    return None
+            except FormatError:
+                return None
+            pool.check(sid)
+            continue
         remaining = c.size
         while remaining:
             size = min(remaining, 4*1024*1024)
@@ -1339,7 +1350,7 @@ def deep_search(case: Case, movies: list[Movie] | _DeferredMovies, pool: ReaderP
         return
     from .structural_index import postings
     lengths = set()
-    profiles = set()
+    needs_certificates = False
     base_pool = getattr(pool, 'discovery_pool', pool)
     catalogue = getattr(case, '_structural_catalogue_lengths', None)
     if catalogue is None and isinstance(getattr(case, 'db', None), sqlite3.Connection):
@@ -1362,9 +1373,9 @@ def deep_search(case: Case, movies: list[Movie] | _DeferredMovies, pool: ReaderP
         if any(not anchors for anchors in required):
             continue
         lengths.update(length for anchors in required for length, _ in anchors)
-        for group in groups:
-            if isinstance(group, Group) and (profile := group.sample_profile()) is not None:
-                profiles.add(profile)
+        if not needs_certificates:
+            needs_certificates = any(isinstance(group, Group) and group.sample_profile() is not None
+                                     for group in groups)
     if catalogue is not None and lengths.issubset(catalogue):
         lengths = catalogue
     elif catalogue:
@@ -1375,15 +1386,13 @@ def deep_search(case: Case, movies: list[Movie] | _DeferredMovies, pool: ReaderP
             discovery, discovery_stats = stack.enter_context(
                 postings(case, base_pool, lengths, _anchor_locations, opt, task))
         certificates = None
-        if profiles:
+        if needs_certificates:
             certificates = stack.enter_context(sample_certificates(
                 case, base_pool, discovery, discovery_stats['discovery_index']))
-            with phase('Deep sample framing', unit='locations') as task:
-                certificates.prepare(profiles, task)
         for batch in _movie_batches(movies, opt.max_groups):
             _deep_batch(case, batch, pool, tools, opt, run_key, incomplete or set(), discovery=discovery,
                         discovery_nal_checks=discovery_stats['nal_checks'], discovery_stats=discovery_stats,
-                        certificates=certificates)
+                        certificates=certificates, complete_index=True)
         if not getattr(base_pool, '_recovery_active', False):
             for sid in pool.sources:
                 pool.check(sid)
@@ -1391,13 +1400,26 @@ def deep_search(case: Case, movies: list[Movie] | _DeferredMovies, pool: ReaderP
 
 def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
                 opt: Options, run_key: str, incomplete: set[str], *, discovery=None, discovery_nal_checks=0,
-                discovery_stats=None, certificates=None) -> None:
+                discovery_stats=None, certificates=None, complete_index=False) -> None:
+    from .structural_index import intersect_locations
+
     groups = {}
     per_movie = {}
     excluded = set()
     requirements = {}
     anchor_lengths = set()
     nominations = defaultdict(list)
+    missing_anchors = {}
+    frequencies = {}
+    uncapped = all(value is None for value in
+                   (opt.max_anchor_checks, opt.max_hits, opt.max_assemblies))
+
+    def frequency(length):
+        if length not in frequencies:
+            row = discovery.execute('SELECT total FROM frequencies WHERE length=?', (length,)).fetchone()
+            frequencies[length] = row[0] if row else 0
+        return frequencies[length]
+
     for movie in movies:
         gs = groups_for(movie)
         required = [group.anchors() for group in gs]
@@ -1407,6 +1429,14 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
             excluded.add(movie.digest)
             continue
         per_movie[movie.digest] = gs
+        if complete_index and uncapped:
+            missing = next(((group.index, length+4, relative)
+                            for group, anchors in zip(gs, required) if isinstance(group, Group)
+                            for length, relative in anchors if not frequency(length)), None)
+            if missing is not None:
+                extent, sample_bytes, relative = missing
+                missing_anchors[movie.digest] = dict(extent=extent, sample_bytes=sample_bytes, relative_offset=relative)
+                continue
         for group, anchors in zip(gs, required):
             key = group.key
             groups[key] = group
@@ -1416,12 +1446,18 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
                     nominations[length].append((key, relative))
             else:
                 requirements[key] = anchors
-    if not groups:
+    if not groups and not missing_anchors:
         return
     certified = {}
     if certificates is not None:
         certified = {key: profile for key, group in groups.items()
                      if isinstance(group, Group) and (profile := group.sample_profile()) is not None}
+        if complete_index and (pending_profiles := set(certified.values()) - certificates.ready):
+            with phase('Deep sample framing', unit='locations') as task:
+                certificates.prepare(pending_profiles, task)
+    for key, anchors in requirements.items():
+        if key not in certified:
+            requirements[key] = sorted(anchors, key=lambda item: (frequency(item[0]), item))
     representatives = {}
     aliases = {}
     for key, profile in certified.items():
@@ -1437,8 +1473,6 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
     # hot, retaining each group's posting order. Explicit cutoffs retain the
     # original group-major replay and disable read reuse.
     by_profile = defaultdict(list)
-    uncapped = all(value is None for value in
-                   (opt.max_anchor_checks, opt.max_hits, opt.max_assemblies))
     if uncapped:
         for key, profile in certified.items():
             if key not in aliases:
@@ -1449,10 +1483,12 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
     require_search_space(case.root)
     with ExitStack() as checkpoint_context, _search_store(case) as search:
         checkpoint = checkpoint_context.enter_context(
-            association_checkpoint(case, pool, run_key, certificates)
-            if uncapped and discovery is not None and certified else nullcontext(None))
-        domains = {key: domain_key(groups[key], profile, requirements[key][0][1])
-                   for key, profile in certified.items()} if checkpoint is not None else {}
+            association_checkpoint(case, pool, run_key)
+            if uncapped and complete_index and any(isinstance(group, Group) for group in groups.values())
+            else nullcontext(None))
+        domains = {key: (domain_key(group, certified[key], requirements[key][0][1]) if key in certified
+                         else raw_domain_key(group, requirements[key]))
+                   for key, group in groups.items() if isinstance(group, Group)} if checkpoint is not None else {}
         restored = {key: checkpoint.register(domain) for key, domain in domains.items()
                     if key not in aliases}
         # An indexed Group picks one seed. Its unique posting keys translate
@@ -1509,7 +1545,7 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
                            for key in groups if key not in aliases}
         capped = set()
         state = dict(anchor_checks=0, nal_checks=discovery_nal_checks, limited=False, stop_reason=None, located_extents=0,
-                     anchor_associations=0, posting_probes=0, posting_rejections=0, duplicate_bases=0)
+                     anchor_associations=0, posting_rejections=0, duplicate_bases=0)
         if restored:
             state['anchor_associations'] = sum(value[2] for value in restored.values())
             state['anchor_checks'] = sum(value[3] for value in restored.values())
@@ -1525,14 +1561,27 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
                 locations = ((sid, at, nominations.get(length, ())) for sid, at, length in
                              _anchor_locations(pool, max(anchor_lengths)+4, nominations.__contains__, opt, state, scan_task))
             else:
+                def replay_rows(rows, members):
+                    try:
+                        for sid, at in rows:
+                            for key, relative in members:
+                                saved = restored.get(key)
+                                if saved is not None and saved[2] and (sid, at) <= tuple(saved[:2]):
+                                    continue
+                                pool.check(sid)
+                                checks_before, hits_before = state['anchor_checks'], counts_by_group[key]
+                                yield sid, at, ((key, relative),)
+                                if saved is not None:
+                                    checkpoint.advance(domains[key], sid, at,
+                                                       state['anchor_checks']-checks_before,
+                                                       counts_by_group[key]-hits_before)
+                    finally:
+                        close = getattr(rows, 'close', None)
+                        if close is not None:
+                            close()
+
                 def replay():
                     seen_profiles = set()
-                    frequencies = {}
-                    raw_lengths = {length for key, anchors in requirements.items() if key not in certified
-                                   for length, _ in anchors}
-                    for length in raw_lengths:
-                        row = discovery.execute('SELECT total FROM frequencies WHERE length=?', (length,)).fetchone()
-                        frequencies[length] = row[0] if row else 0
                     for key, group in groups.items():
                         if key in aliases:
                             continue
@@ -1552,47 +1601,27 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
                             after = None
                             if checkpoint is not None and all(restored[member][2] for member, _ in active):
                                 after = min(tuple(restored[member][:2]) for member, _ in active)
-                            posting_rows = (certificates.locations(profile, after=after) if after is not None
-                                            else certificates.locations(profile))
-                            try:
-                                for sid, at in posting_rows:
-                                    for member, relative in active:
-                                        saved = restored.get(member)
-                                        if saved is not None and saved[2] and (sid, at) <= tuple(saved[:2]):
-                                            continue
-                                        pool.check(sid)
-                                        checks_before, hits_before = state['anchor_checks'], counts_by_group[member]
-                                        yield sid, at-relative, ((member, 0),)
-                                        if checkpoint is not None:
-                                            checked = state['anchor_checks']-checks_before
-                                            checkpoint.advance(domains[member], sid, at, checked,
-                                                               counts_by_group[member]-hits_before)
-                            finally:
-                                close = getattr(posting_rows, 'close', None)
-                                if close is not None:
-                                    close()
-                            continue
-                        # Only real complete Group anchors have the necessary
-                        # sample predicate. Unsupported custom models retain OR.
-                        intersect = isinstance(group, Group)
-                        ordered = sorted(required, key=lambda item: (frequencies[item[0]], item))
-                        seeds = ordered[:1] if intersect else ordered
-                        for length, relative in seeds:
-                            for sid, at in discovery.execute('SELECT sid,start FROM locations WHERE length=? ORDER BY sid,start', (length,)):
-                                pool.check(sid)
-                                start = at-relative
-                                if intersect:
-                                    present = True
-                                    for other_length, other_relative in ordered[1:]:
-                                        state['posting_probes'] += 1
-                                        if discovery.execute('SELECT 1 FROM locations WHERE length=? AND sid=? AND start=?',
-                                                             (other_length, sid, start+other_relative)).fetchone() is None:
-                                            present = False
-                                            state['posting_rejections'] += 1
-                                            break
-                                    if not present:
-                                        continue
-                                yield sid, start, ((key, 0),)
+                            rows = (certificates.locations(profile, after=after) if after is not None
+                                    else certificates.locations(profile))
+                            yield from replay_rows(rows, active)
+                        elif isinstance(group, Group):
+                            length, relative = required[0]
+                            saved = restored.get(key)
+                            before = state['anchor_associations']
+                            previous = saved[2] if saved is not None else 0
+                            if saved is None or not saved[5]:
+                                after = tuple(saved[:2]) if previous else None
+                                rows = intersect_locations(discovery, required, after=after, heartbeat=scan_task.heartbeat)
+                                yield from replay_rows(rows, ((key, relative),))
+                            if len(required) > 1:
+                                matched = previous + (state['anchor_associations'] - before)
+                                state['posting_rejections'] += frequency(length) - matched
+                        else:
+                            # Custom groups can nominate from any anchor.
+                            for length, relative in required:
+                                rows = discovery.execute('SELECT sid,start FROM locations WHERE length=? ORDER BY sid,start',
+                                                         (length,))
+                                yield from replay_rows(rows, ((key, relative),))
                 locations = replay()
             visited_locations = state['anchor_associations'] if checkpoint is not None else 0
             try:
@@ -1624,9 +1653,10 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
                         if key not in certified:
                             if not check_samples(group.movie, mapping, pool, quick=True, chunks=group.chunks):
                                 continue
-                            if not check_samples(group.movie, mapping, pool, chunks=group.chunks):
+                            fingerprint = _group_hash(group, mapping, pool, validate=True)
+                            if fingerprint is None:
                                 continue
-                        if read_cache is not None and certified.get(key) in shared_profiles:
+                        elif read_cache is not None and certified[key] in shared_profiles:
                             fingerprint = _group_hash(group, mapping, pool, read_cache=read_cache)
                         else:
                             fingerprint = _group_hash(group, mapping, pool)
@@ -1650,30 +1680,32 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
                 scan_task.update(visited_locations, anchor_checks=state['anchor_checks'], located_extents=state['located_extents'])
             if state['limited'] or capped:
                 scan_task.outcome('limited', detail=state['stop_reason'] or 'hit capacity reached')
-        if certified:
-            # A source without a certified hit still contributes to the
-            # coverage proof. Check the full scope before reporting results.
-            if checkpoint is not None:
-                checkpoint.complete(set(domains.values()))
-            else:
-                base_pool = getattr(pool, 'discovery_pool', pool)
-                for sid in base_pool.sources:
-                    base_pool.check(sid)
+        # A source without an intersected posting still contributes to the
+        # coverage proof. Check the full scope before reporting results.
+        if checkpoint is not None:
+            checkpoint.complete(set(domains.values()))
+        elif complete_index or certified:
+            base_pool = getattr(pool, 'discovery_pool', pool)
+            for sid in base_pool.sources:
+                base_pool.check(sid)
         for movie in movies:
             if movie.digest in excluded:
                 continue
             gs = per_movie[movie.digest]
-            counts = [counts_by_group[aliases.get(g.key, g.key)] for g in gs]
+            missing = missing_anchors.get(movie.digest)
+            counts = [0]*len(gs) if missing else [counts_by_group[aliases.get(g.key, g.key)] for g in gs]
             limited = state['limited'] or movie.digest in incomplete or any(g.key in capped for g in gs)
             details = {'extents': len(gs), 'located_extents': sum(n > 0 for n in counts),
                        'hit_counts': counts, 'anchor_checks': state['anchor_checks'],
                        'nal_checks': state['nal_checks'], 'stop_reason': state['stop_reason'],
                        'shared_discovery': discovery is not None,
-                       'anchor_associations': state['anchor_associations'], 'posting_probes': state['posting_probes'],
+                       'anchor_associations': state['anchor_associations'], 'posting_probes': 0,
                        'posting_rejections': state['posting_rejections'], 'duplicate_bases': state['duplicate_bases'],
                        'shared_extent_domains': len(aliases),
                        'discovery': discovery_stats or {},
                        'model': 'Each video chunk plus adjacent audio remains contiguous; no within-extent sector permutation.'}
+            if missing:
+                details.update(association_skipped=True, missing_required_anchor=missing)
             if any(n == 0 for n in counts):
                 finish(case, movie, [], limited, 'scattered_extents', run_key, details)
                 continue
@@ -1730,18 +1762,23 @@ def _group_physical_ranges(group, choice, pool, cache=None):
     if cache is not None and key in cache:
         pool.check(sid)
         cache.move_to_end(key)
-        yield from cache[key]
-        return
+        return cache[key]
     parts = []
     for chunk in group.chunks:
         for part in pool.provenance(sid, start+chunk.offset-group.start, chunk.size):
             physical = pool.physical_key(part['source_id'])
-            parts.append((*physical, part['source_offset'], part['source_offset']+part['length']))
+            lo, hi = part['source_offset'], part['source_offset']+part['length']
+            # Join touching pieces of the footprint without hiding byte reuse.
+            if parts and parts[-1][:2] == physical and parts[-1][2] < lo == parts[-1][3] < hi:
+                parts[-1] = (*physical, parts[-1][2], hi)
+            else:
+                parts.append((*physical, lo, hi))
+    footprint = tuple(parts)
     if cache is not None:
         if len(cache) >= 4096:
             cache.popitem(last=False)
-        cache[key] = tuple(parts)
-    yield from parts
+        cache[key] = footprint
+    return footprint
 
 
 class _HitQueries:
@@ -1778,6 +1815,10 @@ class _HitQueries:
     def select(self, key, projection, **options):
         return self.search.execute(*self._query(key, projection, **options))
 
+    def locations(self, key, fingerprint=None):
+        return self.select(key, 'sid,start', fingerprint=fingerprint,
+                           suffix='ORDER BY fingerprint,sid,start')
+
     def fingerprint_count(self, key):
         # Older SQLite versions sort COUNT(DISTINCT) despite this ordered index.
         # Counting a grouped index stream keeps those runtimes bounded too.
@@ -1791,18 +1832,17 @@ def _prune_physical_domains(search, groups, pool, stats, footprints, *, hits=Non
     hits = hits if hits is not None else _HitQueries(search)
     total = sum(hits.select(group.key, 'count(*)').fetchone()[0]
                 for group in groups)
-    if total > 4096 or len(groups) < 2:
+    if total > MAX_CONSTRAINT_CHOICES or len(groups) < 2:
         stats['constraint_complete'] = False
-        stats['constraint_skipped_large_domains'] = total > 4096
-        return
-    from .constraints import prune_domains
+        stats['constraint_skipped_large_domains'] = total > MAX_CONSTRAINT_CHOICES
+        return True
     domains = []
     for group in groups:
         domain = []
         unavailable = []
         for choice in hits.select(group.key, 'sid,start', suffix='ORDER BY sid,start'):
             try:
-                parts = tuple(_group_physical_ranges(group, choice, pool, footprints))
+                parts = _group_physical_ranges(group, choice, pool, footprints)
             except FormatError:
                 # An earlier movie may have demoted these hits after discovery.
                 # This scope exclusion is not a byte-validation negative.
@@ -1814,12 +1854,19 @@ def _prune_physical_domains(search, groups, pool, stats, footprints, *, hits=Non
         domains.append(domain)
     pruned, counters = prune_domains(domains)
     stats.update(counters)
-    if not counters['constraint_complete']:
-        return
-    for group, before, after in zip(groups, domains, pruned):
-        retained = {choice for choice, _ in after}
-        search.executemany('DELETE FROM hits WHERE movie=? AND g=? AND sid=? AND start=?',
-                           ((*group.key, *choice) for choice, _ in before if choice not in retained))
+    if any(not domain for domain in pruned):
+        return False
+    if counters['constraint_conflicts'] and not has_distinct_witness_slots(
+            (parts for _, parts in domain) for domain in pruned):
+        stats['constraint_capacity_rejections'] += 1
+        return False
+    if counters['constraint_removed']:
+        for group, before, after in zip(groups, domains, pruned):
+            if len(before) != len(after):
+                retained = {choice for choice, _ in after}
+                search.executemany('DELETE FROM hits WHERE movie=? AND g=? AND sid=? AND start=?',
+                                   ((*group.key, *choice) for choice, _ in before if choice not in retained))
+    return True
 
 
 def _prune_initial_avc(search, groups, pool, stats, task, hits, footprints):
@@ -1871,16 +1918,52 @@ def _prune_initial_avc(search, groups, pool, stats, task, hits, footprints):
             task.heartbeat(**stats)
 
 
+def _available_footprints(hits, group, fingerprint, pool, cache):
+    with closing(hits.locations(group.key, fingerprint)) as cursor:
+        for choice in cursor:
+            try:
+                yield _group_physical_ranges(group, choice, pool, cache)
+            except FormatError:
+                continue
+
+
+def _place_group(group, choice, pool, occupied, footprints, stats, task):
+    """Insert a complete footprint or leave the occupied ranges as they were."""
+    stats['partial_assignments_checked'] += 1
+    parts, inserted = (), 0
+    try:
+        if pool is not None:
+            parts = _group_physical_ranges(group, choice, pool, footprints)
+        for extent in parts:
+            at = bisect_left(occupied, extent)
+            if ((at and occupied[at-1][:2] == extent[:2] and occupied[at-1][3] > extent[2]) or
+                    (at < len(occupied) and occupied[at][:2] == extent[:2] and extent[3] > occupied[at][2])):
+                raise FormatError('physical source bytes reused or overlapped')
+            occupied.insert(at, extent)
+            inserted += 1
+    except FormatError:
+        for extent in islice(parts, inserted):
+            occupied.pop(bisect_left(occupied, extent))
+        stats['partial_assignments_rejected'] += 1
+        parts = None
+    if task is not None and stats['partial_assignments_checked'] % 4096 == 0:
+        task.heartbeat(**stats)
+    return parts
+
+
 def _content_assemblies(search, groups, pool, stats, task, *, strict=False):
     footprints = OrderedDict()
     hits = _HitQueries(search)
     if strict:
         _prune_initial_avc(search, groups, pool, stats, task, hits, footprints)
-    _prune_physical_domains(search, groups, pool, stats, footprints, hits=hits)
+    stats['constraint_capacity_rejections'] = 0
+    if not _prune_physical_domains(search, groups, pool, stats, footprints, hits=hits):
+        return
     distinct = [hits.fingerprint_count(group.key) for group in groups]
     if any(count == 0 for count in distinct):
         return
     order = sorted(range(len(groups)), key=lambda i: distinct[i])
+    ordered_groups = [groups[i] for i in order]
     cursors = []
     selected = []
     # One active feasible witness, with per-group deltas: no full-prefix snapshots.
@@ -1891,8 +1974,9 @@ def _content_assemblies(search, groups, pool, stats, task, *, strict=False):
             witness_choices.pop()
             for extent in witness_parts.pop():
                 occupied.pop(bisect_left(occupied, extent))
+        group = ordered_groups[depth]
         if len(cursors) <= depth:
-            cursors.append(hits.select(groups[order[depth]].key, 'fingerprint,count(*)',
+            cursors.append(hits.select(group.key, 'fingerprint,count(*)',
                                        suffix='GROUP BY fingerprint ORDER BY fingerprint'))
         choice = next(cursors[depth], None)
         if choice is None:
@@ -1906,29 +1990,31 @@ def _content_assemblies(search, groups, pool, stats, task, *, strict=False):
         else:
             selected.append(choice)
         stats['content_prefixes_checked'] += 1
-        indices = order[:depth+1]
         # Usually the existing witness can be extended without revisiting any
         # older provenance. Greedy failure is never proof of impossibility.
-        extension = _assemblies(search, [groups[order[depth]]], pool, counts=[choice[1]],
-                                fingerprints=[choice[0]], stats=stats, task=task, initial_occupied=occupied, footprints=footprints, hits=hits)
-        try:
-            added = next(extension, None)
-        finally:
-            extension.close()
-        if added is not None:
-            witness_choices.append(added[0])
-            parts = list(_group_physical_ranges(groups[order[depth]], added[0], pool, footprints))
+        with closing(hits.locations(group.key, choice[0])) as locations:
+            for location in locations:
+                parts = _place_group(group, location, pool, occupied, footprints, stats, task)
+                if parts is not None:
+                    break
+            else:
+                parts = None
+        if parts is not None:
+            witness_choices.append(location)
             witness_parts.append(parts)
-            for extent in parts:
-                occupied.insert(bisect_left(occupied, extent), extent)
         else:
-            physical = _assemblies(search, [groups[i] for i in indices], pool,
-                                   counts=[item[1] for item in selected],
-                                   fingerprints=[item[0] for item in selected], stats=stats, task=task, footprints=footprints, hits=hits)
-            try:
-                witness = next(physical, None)
-            finally:
-                physical.close()
+            prefix = ordered_groups[:depth+1]
+            fingerprints, counts = zip(*selected)
+            witness = None
+            if sum(counts) <= MAX_CONSTRAINT_CHOICES and not has_distinct_witness_slots(
+                    _available_footprints(hits, g, fingerprint, pool, footprints)
+                    for g, fingerprint in zip(prefix, fingerprints)):
+                stats['constraint_capacity_rejections'] += 1
+            else:
+                with closing(_assemblies(search, prefix, pool, counts=counts,
+                                         fingerprints=fingerprints, stats=stats, task=task,
+                                         footprints=footprints, hits=hits)) as physical:
+                    witness = next(physical, None)
             if witness is None:
                 stats['content_prefixes_rejected'] += 1
                 task.heartbeat(**stats)
@@ -1936,13 +2022,13 @@ def _content_assemblies(search, groups, pool, stats, task, *, strict=False):
             # A new location may require reassigning any earlier group. The new
             # jointly feasible witness also proves each shorter content prefix.
             witness_choices = list(witness)
-            witness_parts = [list(_group_physical_ranges(groups[i], item, pool, footprints)) for i, item in zip(indices, witness)]
+            witness_parts = [_group_physical_ranges(g, item, pool, footprints) for g, item in zip(prefix, witness)]
             occupied = sorted(extent for parts in witness_parts for extent in parts)
         if depth+1 == len(groups):
             stats['content_tuples_considered'] += 1
             def restore(choices):
                 result = [None] * len(groups)
-                for index, location in zip(indices, choices):
+                for index, location in zip(order, choices):
                     result[index] = location
                 return tuple(result)
             first = tuple(witness_choices)
@@ -1950,7 +2036,7 @@ def _content_assemblies(search, groups, pool, stats, task, *, strict=False):
                 yield restore(first)
                 # Only needed if the first witness became unavailable before
                 # its content could be evaluated; retain all alternative proofs.
-                physical = _assemblies(search, [groups[i] for i in indices], pool,
+                physical = _assemblies(search, ordered_groups, pool,
                                        counts=[item[1] for item in selected],
                                        fingerprints=[item[0] for item in selected], stats=stats, task=task, footprints=footprints, hits=hits)
                 try:
@@ -1964,14 +2050,14 @@ def _content_assemblies(search, groups, pool, stats, task, *, strict=False):
             depth += 1
 
 
-def _assemblies(search, groups, pool=None, *, counts=None, stats=None, task=None, fingerprints=None, initial_occupied=(), footprints=None, hits=None):
+def _assemblies(search, groups, pool=None, *, counts=None, stats=None, task=None, fingerprints=None, footprints=None, hits=None):
     """Enumerate all feasible physical assignments without expanding conflicts."""
     hits = hits if hits is not None else _HitQueries(search)
     order = sorted(range(len(groups)), key=lambda i: counts[i]) if counts is not None else list(range(len(groups)))
     cursors = []
     choices = [None] * len(groups)
     inserted = []
-    occupied = list(initial_occupied)
+    occupied = []
     stats = stats if stats is not None else {'partial_assignments_checked': 0, 'partial_assignments_rejected': 0}
     depth = 0
     while depth >= 0:
@@ -1985,38 +2071,18 @@ def _assemblies(search, groups, pool=None, *, counts=None, stats=None, task=None
                 occupied.pop(bisect_left(occupied, extent))
         if len(cursors) <= depth:
             index = order[depth]
-            cursors.append(hits.select(groups[index].key, 'sid,start',
-                                       fingerprint=fingerprints[index] if fingerprints is not None else None,
-                                       suffix='ORDER BY fingerprint,sid,start'))
+            cursors.append(hits.locations(groups[index].key, fingerprints[index] if fingerprints is not None else None))
         choice = next(cursors[depth], None)
         if choice is None:
             cursors.pop().close()
             choices[order[depth]] = None
             depth -= 1
             continue
-        stats['partial_assignments_checked'] += 1
-        added = []
-        try:
-            group = groups[order[depth]]
-            if pool is not None:
-                for extent in _group_physical_ranges(group, choice, pool, footprints):
-                    at = bisect_left(occupied, extent)
-                    if ((at and occupied[at-1][:2] == extent[:2] and occupied[at-1][3] > extent[2]) or
-                            (at < len(occupied) and occupied[at][:2] == extent[:2] and extent[3] > occupied[at][2])):
-                        raise FormatError('physical source bytes reused or overlapped')
-                    occupied.insert(at, extent)
-                    added.append(extent)
-        except FormatError:
-            for extent in added:
-                occupied.pop(bisect_left(occupied, extent))
-            stats['partial_assignments_rejected'] += 1
-            if task is not None and stats['partial_assignments_checked'] % 4096 == 0:
-                task.heartbeat(**stats)
+        parts = _place_group(groups[order[depth]], choice, pool, occupied, footprints, stats, task)
+        if parts is None:
             continue
-        if task is not None and stats['partial_assignments_checked'] % 4096 == 0:
-            task.heartbeat(**stats)
         choices[order[depth]] = choice
-        inserted.append(added)
+        inserted.append(parts)
         depth += 1
 
 

@@ -4,7 +4,7 @@ Postings describe available encoded bytes, never recovery ownership. Tier/owner
 policy is applied by consumers. Interrupted sources have no completion receipt;
 their partial postings may be retained, but never establish a negative match.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, is_dataclass
 import hashlib
 import json
@@ -125,6 +125,34 @@ def _session(case, pool, *, existing_only=False):
     except BaseException:
         db.close()
         raise
+
+
+def intersect_locations(db, ordered_anchors, *, after=None, heartbeat=None):
+    """Stream seed postings whose shifted anchors all exist in the same source."""
+    seed_length, seed_relative = ordered_anchors[0]
+    probes = ' AND EXISTS (SELECT 1 FROM locations WHERE length=? AND sid=seed.sid AND start=seed.start+? LIMIT 1)'
+    conditions = probes * (len(ordered_anchors)-1)
+    shifts = tuple(value for length, relative in ordered_anchors[1:]
+                   for value in (length, relative-seed_relative))
+    seed = 'SELECT sid,start FROM locations AS seed WHERE length=?'
+    order = ' ORDER BY sid,start'
+    while True:
+        lower = ' AND (sid,start)>(?,?)' if after is not None else ''
+        params = (seed_length, *after) if after is not None else (seed_length,)
+        # Bound the seed work even when an entire page has no survivors.
+        upper = None
+        if shifts:
+            with closing(db.execute(seed+lower+order+' LIMIT 1 OFFSET 4095', params)) as cursor:
+                upper = cursor.fetchone()
+        bounds = ' AND (sid,start)<=(?,?)' if upper is not None else ''
+        with closing(db.execute(seed+lower+bounds+conditions+order,
+                                (*params, *(upper or ()), *shifts))) as cursor:
+            yield from cursor
+        if heartbeat is not None:
+            heartbeat()
+        if upper is None:
+            return
+        after = upper
 
 
 @contextmanager
