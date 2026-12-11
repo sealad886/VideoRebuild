@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from videorebuild.run_status import RunStatus
 from videorebuild.storage import Case
 from videorebuild.tui_model import Settings, build_arguments, snapshot
 
@@ -170,7 +171,7 @@ class TuiSnapshotTests(unittest.TestCase):
         with Case(self.case) as case:
             old = (datetime.now() - timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
             (self.case / 'run.log').write_text(
-                f'{old} INFO Progress: Old scan | running | 90/100 bytes | elapsed 10s\n')
+                f'{old} INFO Progress: Old scan | running | 90/100 bytes | elapsed 10s | batch\n')
             case.event('recovery_started', {'run_key': 'new'})
             self.assertEqual(snapshot(self.case)['progress'], [])
 
@@ -178,11 +179,28 @@ class TuiSnapshotTests(unittest.TestCase):
         with Case(self.case):
             stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
             (self.case / 'run.log').write_text(
-                f'{stamp} INFO Progress: Scan | running | 25/100 bytes | elapsed 10s\n'
-                f'{stamp} INFO Progress: Scan | finished | 100/100 bytes | elapsed 11s')
+                f'{stamp} INFO Progress: Scan | running | 25/100 bytes | elapsed 10s | batch\n'
+                f'{stamp} INFO Progress: Scan | finished | 100/100 bytes | elapsed 11s | batch')
             observed = snapshot(self.case)
             self.assertEqual(observed['progress'][0]['completed'], 25)
             self.assertEqual(observed['progress'][0]['status'], 'running')
+
+    def test_saved_plan_and_batch_survive_log_tail_and_watch_reconnection(self):
+        with Case(self.case):
+            run = RunStatus(self.case, ['run', '--case', str(self.case)], ['Index inputs', 'Evaluate recordings'])
+            run.step(1)
+            run.observe_batch('Catalogue', 'running',
+                              'Progress: Catalogue | running | 25/100 rows | elapsed 10s | batch | ETA ~30s')
+            (self.case / 'run.log').write_text('detail\n' * 20_000)
+            observed = snapshot(self.case)
+            self.assertEqual(observed['run']['stage'], 1)
+            self.assertIn('--watch', observed['run']['watch_command'])
+            self.assertIn(str(self.case), observed['run']['resume_command'])
+            self.assertEqual(observed['progress'][0]['eta_seconds'], 30)
+        observed = snapshot(self.case)
+        self.assertFalse(observed['busy'])
+        self.assertTrue(observed['progress'][0]['historical'])
+        self.assertIsNone(observed['progress'][0]['eta_seconds'])
 
     def test_attempt_table_is_never_read(self):
         with Case(self.case) as case:

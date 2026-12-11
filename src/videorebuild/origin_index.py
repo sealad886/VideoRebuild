@@ -150,7 +150,7 @@ class OriginIndex:
                    if not lengths.issubset(self.profiles.get(relative, ()))}
         if not grouped:
             return
-        with phase('Index whole payload origins', unit='origins') as task:
+        with phase('Index whole payload origins', unit='origins', batch=True) as task:
             for relative, lengths in sorted(grouped.items()):
                 if lengths.issubset(self.profiles.get(relative, ())):
                     continue

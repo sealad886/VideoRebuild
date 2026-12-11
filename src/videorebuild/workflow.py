@@ -79,7 +79,7 @@ def intake(case: Case, args) -> None:
                     '(source_id INTEGER NOT NULL,offset INTEGER NOT NULL,PRIMARY KEY(source_id,offset))')
     if args.extents:
         image_id = image_ids[0]
-        with phase('Importing and indexing filesystem mappings', unit='records') as task:
+        with phase('Importing filesystem mappings', unit='records', batch=True) as task:
             records = usable = blocked = 0
             # Stage every mapping before scanning. A malformed trailing XML document
             # must roll back all imported streams, rather than publish a partial import.
@@ -116,15 +116,17 @@ def intake(case: Case, args) -> None:
                 case.invalidate_results()
             task.update(records, usable=usable, blocked=blocked)
             case.event('filesystem_mapping_imported', {'objects': records, 'usable': usable, 'blocked': blocked})
+        with phase('Scanning mapped streams', unit='streams', batch=True) as task:
             for row in case.db.execute("SELECT * FROM sources WHERE kind='logical' ORDER BY id"):
                 if not is_ignored_source(dict(row)):
                     scan_logical(case, row['id'])
+                    task.advance()
     else:
         # PhotoRec mappings establish verified initialization locations; the
         # image is indexed once so discovery need not trust carve lengths.
         if args.report:
             report = args.report.expanduser().resolve()
-            with phase('Verifying PhotoRec recovered headers', unit='records') as task:
+            with phase('Verifying PhotoRec recovered headers', unit='records', batch=True) as task:
                 physical = case.physical_sources()
                 with ReaderPool(physical, physical_sources=physical) as pool:
                     selected = 0
@@ -161,10 +163,16 @@ def intake(case: Case, args) -> None:
                         raise
                 task.heartbeat(verified=selected)
                 case.event('photorec_anchors_verified', {'selected': selected})
-        for sid in image_ids:
-            scan_logical(case, sid)
-    for path in input_files(roots, case.root, args.all_files):
-        scan_logical(case, case.register_source(path, 'file'))
+        if image_ids:
+            with phase('Scanning intake images', total=len(image_ids), unit='images', batch=True) as task:
+                for sid in image_ids:
+                    scan_logical(case, sid)
+                    task.advance()
+    if roots:
+        with phase('Scanning recovered files', unit='files', batch=True) as task:
+            for path in input_files(roots, case.root, args.all_files):
+                scan_logical(case, case.register_source(path, 'file'))
+                task.advance()
     with phase('Rechecking intake metadata', total=sum(binding[name] is not None for name in ('report', 'extents', 'mapfile')), unit='files') as task:
         for name in ('report', 'extents', 'mapfile'):
             if getattr(args, name) is None:

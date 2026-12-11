@@ -161,11 +161,11 @@ def validate_prefix(candidate: Path, data: bytes, prefix, tools: dict, timeout: 
 
 def verify_completed(case) -> None:
     """Verify committed publications and their evidence before doing new work."""
-    with phase('Verify fragmented committed jobs', unit='jobs') as verification_task:
+    with phase('Verify fragmented committed jobs', unit='jobs', batch=True) as verification_task:
         for job in case.get_jobs('fragmented'):
-            verification_task.advance()
             detail = job['detail']
             if not detail.get('outputs'):
+                verification_task.advance()
                 continue
             historical = bool(detail.get('historical_validation'))
             evidence_root = case.root / ('attempts' if historical else 'work')
@@ -189,6 +189,7 @@ def verify_completed(case) -> None:
                         raise SafetyError(f'Missing or changed fragmented manifest: {manifest}')
             if len(detail.get('output_evidence', [])) != len(detail['outputs']):
                 raise SafetyError('Incomplete fragmented publication evidence')
+            verification_task.advance()
 
 
 def _fragment_jobs(case):
@@ -326,18 +327,25 @@ def restore_fragmented_job(case, pool, job):
 def _initialization_locations(case, pool, discovery_task):
     """Stream indexed locations before reading metadata for eligible jobs."""
     has_anchors = case.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verified_anchors'").fetchone()
-    for sid, source in sorted(pool.sources.items()):
-        # Completed jobs may skip all media reads, but never source identity checks.
-        pool.check(sid)
+    queries = []
+    total = 0
+    for sid in sorted(pool.sources):
         constrained = bool(has_anchors and case.db.execute(
             'SELECT 1 FROM verified_anchors WHERE source_id=? LIMIT 1', (sid,)).fetchone())
-        if constrained:
-            rows = case.db.execute('SELECT offset FROM verified_anchors WHERE source_id=? ORDER BY offset', (sid,))
-        else:
-            rows = case.db.execute("SELECT offset FROM atoms WHERE source_id=? AND kind='ftyp' ORDER BY offset", (sid,))
+        selection = ('FROM verified_anchors WHERE source_id=?' if constrained else
+                     "FROM atoms WHERE source_id=? AND kind='ftyp'")
+        # Both counts walk only the matching ranges of covering indexes.
+        total += case.db.execute('SELECT COUNT(*) '+selection, (sid,)).fetchone()[0]
+        queries.append((sid, selection))
+    discovery_task.update(total=total)
+
+    for sid, selection in queries:
+        # Completed jobs may skip all media reads, but never source identity checks.
+        pool.check(sid)
+        source = pool.sources[sid]
+        rows = case.db.execute('SELECT offset '+selection+' ORDER BY offset', (sid,))
         previous = next(rows, None)
         while previous is not None:
-            discovery_task.advance()
             current = int(previous[0])
             following = next(rows, None)
             boundary = int(following[0]) if following is not None else source['size']
@@ -635,7 +643,7 @@ def recover_fragmented(case, pool, tools: dict, options, limit=None, retry: bool
                 case.result(saved['key'], saved['status'], prior, kind='fragmented')
     processed = 0
     visited_sources = set()
-    with phase('Fragmented initialization locations examined', unit='candidates') as discovery_task, phase('Fragmented jobs visited', unit='jobs') as job_task:
+    with phase('Fragmented initialization locations examined', unit='candidates', batch=True) as discovery_task, phase('Fragmented jobs visited', unit='jobs') as job_task:
         for sid, source, offset, boundary in _initialization_locations(case, pool, discovery_task):
             visited_sources.add(sid)
             key = f'{sid}:{offset}'
@@ -654,11 +662,14 @@ def recover_fragmented(case, pool, tools: dict, options, limit=None, retry: bool
             if old is not None and not (policy_changed or job_policy_changed or pending_publication or retry and
                     _fragment_retry_pending(old, reconstruct_only)):
                 pool.check(sid)
+                discovery_task.advance()
                 continue
             if limit is not None and processed >= limit:
+                discovery_task.outcome('limited', detail='pending-job limit reached')
                 break
             init = _read_initialization(pool, sid, source, offset, boundary)
             if init is None:
+                discovery_task.advance()
                 continue
             if old is None:
                 job_task.advance()
@@ -669,6 +680,7 @@ def recover_fragmented(case, pool, tools: dict, options, limit=None, retry: bool
                             'reason': 'record_window_excludes_media', 'outputs': [],
                             'search_policy': search_policy}, kind='fragmented')
                 processed += 1
+                discovery_task.advance()
                 continue
             pool.check(sid)
             attempt = case.root / 'work' / ('fragment-'+uuid.uuid4().hex)
@@ -952,6 +964,7 @@ def recover_fragmented(case, pool, tools: dict, options, limit=None, retry: bool
             detail['evidence_sha256'] = file_sha256(evidence)
             case.result(key, status, detail, kind='fragmented')
             processed += 1
+            discovery_task.advance()
             LOG.info('Fragmented source=%s offset=%d status=%s outputs=%d', sid, offset, status, len(detail['outputs']))
     # Reused jobs do not enter the per-job read/finish checks. Recheck every
     # visited source even when discovery ends or the pending-job limit breaks.

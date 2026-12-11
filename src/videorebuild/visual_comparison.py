@@ -263,7 +263,8 @@ def find_visual_candidates(recovered_paths: list[Path], archive_paths: list[Path
                 results.complete = False
                 return None
 
-        with phase('Fingerprint recovered video for visual review', total=len(recovered_paths), unit='videos') as task:
+        with phase('Fingerprint recovered video for visual review', total=len(recovered_paths),
+                   unit='videos', batch=True) as task:
             for path in recovered_paths:
                 fingerprint = load(path)
                 if fingerprint is not None:
@@ -278,7 +279,8 @@ def find_visual_candidates(recovered_paths: list[Path], archive_paths: list[Path
                         skipped += 1
                 task.advance(errors=failures, low_information=skipped, limited=limited)
         if recovered:
-            with phase('Fingerprint archive video for visual review', total=len(archive_paths), unit='videos') as task:
+            with phase('Fingerprint archive video for visual review', total=len(archive_paths),
+                       unit='videos', batch=True) as task:
                 for path in archive_paths:
                     fingerprint = load(path)
                     if fingerprint is not None:

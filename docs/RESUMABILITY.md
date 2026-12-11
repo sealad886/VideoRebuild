@@ -89,6 +89,15 @@ while retaining compatible case queues, source indexes and structural discovery.
 
 ## Reading progress and managing the case
 
+The terminal interface launches jobs in the background. Reopen the monitor
+with `videorebuild tui --case CASE --watch`. The TUI prints the exact watch
+and work-resume commands on exit and shows them under **C** in the monitor.
+
+`run-status.json` records the latest operation's plan, current step, batch
+progress, and outcome on the case volume. The worker updates it while the
+watch is detached. If the worker stops before recording its outcome, the
+monitor displays the last saved progress as interrupted once the lock is idle.
+
 Use `run.log` for the current phase and checkpoint reuse. Association locations,
 anchor checks and located extents describe search work; they do not count
 successfully reconstructed recordings. Reported counters are not a whole-case

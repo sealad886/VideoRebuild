@@ -391,7 +391,7 @@ def _compare(recovered: Path, archive: Path, output: Path, *,
     errors = [{'side': 'recovered', **item} for item in recovered_inventory_errors]
     errors.extend({'side': 'archive', **item} for item in archive_inventory_errors)
     recovered_media, requested, recovered_stamps = {}, {}, {}
-    with phase('Reading recovered video metadata', total=len(recovered_paths), unit='files') as task:
+    with phase('Reading recovered video metadata', total=len(recovered_paths), unit='files', batch=True) as task:
         for path in recovered_paths:
             try:
                 recovered_stamps[str(path)] = _stamp(path)
@@ -431,7 +431,7 @@ def _compare(recovered: Path, archive: Path, output: Path, *,
         key_widths = {}
         for codec, config, width, _ in requested:
             key_widths.setdefault((codec, config), set()).add(width)
-        with phase('Indexing archive video metadata', total=len(archive_paths), unit='files') as task:
+        with phase('Indexing archive video metadata', total=len(archive_paths), unit='files', batch=True) as task:
             for path in archive_paths:
                 stamp, media, error = (), None, None
                 try:
@@ -486,7 +486,7 @@ def _compare(recovered: Path, archive: Path, output: Path, *,
             return path, evidence
 
         represented = 0
-        with phase('Comparing recovered video content', total=len(recovered_paths), unit='files') as task:
+        with phase('Comparing recovered video content', total=len(recovered_paths), unit='files', batch=True) as task:
             for path in recovered_paths:
                 row = {'path': str(path), 'status': 'no_match', 'archive_path': '',
                        'method': '', 'detail': 'No complete encoded-video match found; absence is unproven.',

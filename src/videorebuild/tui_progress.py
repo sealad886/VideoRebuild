@@ -5,6 +5,7 @@ from datetime import datetime
 import math
 import re
 
+from .run_status import ACTIVE_PHASES
 
 _PROGRESS = re.compile(
     r'^(?:(?P<timestamp>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}) INFO )?'
@@ -12,8 +13,11 @@ _PROGRESS = re.compile(
     r'(?P<completed>[0-9,]{1,30})(?:/(?P<total>[0-9,]{1,30}))? '
     r'(?P<unit>[a-zA-Z_]+)(?: \([0-9.]+%\))? \| '
     r'elapsed (?P<elapsed>[0-9.]{1,30})s(?P<rest>(?: \| .*)?)$')
-_ACTIVE = {'started', 'running'}
-_SCOPE_NOTE = 'Phase work only; overall recovery total and ETA are unknown.'
+_ETA = re.compile(r'^ \| batch \| ETA ~([0-9.]{1,30})s(?: \||$)')
+_LEGACY_BATCHES = {'Deep structural index', 'Deep sample framing', 'Deep search available bytes',
+                   'Deep anchor associations', 'Index whole payload origins',
+                   'Ordinary catalogue jobs visited', 'Fragmented jobs visited',
+                   'Fragmented initialization locations examined'}
 
 
 def _count(value: str | None) -> int | None:
@@ -35,18 +39,18 @@ def _record(line: str) -> dict | None:
             return None
         stamp = (datetime.strptime(match['timestamp'], '%Y-%m-%d %H:%M:%S,%f').timestamp()
                  if match['timestamp'] else None)
+        batch = match['rest'].split(' | ', 2)[1:2] == ['batch']
+        eta = _ETA.match(match['rest'])
         return {'label': match['label'], 'status': match['status'],
                 'completed': _count(match['completed']), 'total': _count(match['total']),
                 'unit': match['unit'], 'elapsed_seconds': elapsed, 'timestamp': stamp,
-                # Scanner placeholder counters in older runtimes are not verified
-                # discovery totals. Preserve those in the raw log, not in bars.
-                'detail': ''}
+                'batch': batch, 'estimate': float(eta[1]) if eta else None}
     except (ValueError, OverflowError, OSError):
         return None
 
 
 def progress_observations(lines: list[str], *, busy: bool | None, now: float,
-                          run_started: float | None = None) -> tuple[list[dict], str]:
+                          run_started: float | None = None, batches_only: bool = False) -> list[dict]:
     """Return at most three recent phase observations from already bounded text.
 
     Counts come from complete log records, never job-history percentages. Nested
@@ -63,7 +67,7 @@ def progress_observations(lines: list[str], *, busy: bool | None, now: float,
             error_context = True
             continue
         record = _record(line)
-        if record is None:
+        if record is None or (batches_only and not record['batch'] and record['label'] not in _LEGACY_BATCHES):
             continue
         stamp = record['timestamp']
         # recovery_started is committed just after its enclosing phase starts;
@@ -73,7 +77,7 @@ def progress_observations(lines: list[str], *, busy: bool | None, now: float,
         error_context = False
         label = record['label']
         position = next((i for i, item in enumerate(active) if item['label'] == label), None)
-        if record['status'] in _ACTIVE:
+        if record['status'] in ACTIVE_PHASES:
             if position is None:
                 active.append(record)
             elif record['status'] == 'started':
@@ -84,7 +88,6 @@ def progress_observations(lines: list[str], *, busy: bool | None, now: float,
         elif position is not None:
             del active[position:]
         latest = record
-    # Small terminals must show the measured inner work before opaque parents.
     selected = list(reversed(active[-3:]))
     if latest is not None and latest not in selected:
         selected = [latest, *selected[:2]]
@@ -92,6 +95,7 @@ def progress_observations(lines: list[str], *, busy: bool | None, now: float,
     for record in selected:
         item = dict(record)
         stamp = item.pop('timestamp')
+        eta = item.pop('estimate')
         # A newer unrelated log write cannot make an old phase fresh.
         age = max(0.0, now - stamp) if stamp is not None else None
         stale = age is None or age > 30
@@ -100,24 +104,15 @@ def progress_observations(lines: list[str], *, busy: bool | None, now: float,
         if total is not None and completed > total:
             item['detail'] = 'Reported count exceeds its total; percentage unavailable.'
         fraction = completed / total if total is not None and total > 0 and completed <= total else None
-        if item['status'] not in _ACTIVE | {'finished'} and fraction == 1:
+        if item['status'] not in ACTIVE_PHASES | {'finished'} and fraction == 1:
             fraction = None
-        eta = None
-        if (not stale and not historical and item['status'] == 'running' and
-                item['unit'] == 'bytes' and fraction is not None and 0 < completed < total and
-                item['elapsed_seconds'] > 0):
+        if (eta is None and not item['batch'] and item['label'] in _LEGACY_BATCHES and
+                item['unit'] == 'bytes' and fraction is not None and 0 < fraction < 1):
             eta = (total - completed) * item['elapsed_seconds'] / completed
-            if not math.isfinite(eta):
-                eta = None
+        if (stale or historical or item['status'] != 'running' or fraction is None or
+                not 0 < fraction < 1 or eta is None or not math.isfinite(eta) or eta <= 0):
+            eta = None
         item.update(fraction=fraction, eta_seconds=eta,
-                    eta_basis='phase_average' if eta is not None else None,
                     age_seconds=age, stale=stale, historical=historical)
         observations.append(item)
-    note = _SCOPE_NOTE
-    if busy is not True:
-        note += ' No verified active phase; showing last logged observations.'
-    elif error_context:
-        note += ' An error followed the last progress record.'
-    elif not observations:
-        note += ' Waiting for a complete progress record from this run.'
-    return observations, note
+    return observations

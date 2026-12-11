@@ -21,7 +21,7 @@ class ProgressTests(unittest.TestCase):
     def test_updates_throttled_and_finishing_does_not_fill_remaining_work(self):
         output, clock = io.StringIO(), Clock()
         with reporting(stream=output, interval=5, clock=clock):
-            with phase('Scanning available ranges', total=100, unit='bytes') as task:
+            with phase('Scanning available ranges', total=100, unit='bytes', batch=True) as task:
                 self.assertEqual(len(output.getvalue().splitlines()), 1)
                 for count in range(1, 5):
                     clock.now = count
@@ -36,6 +36,7 @@ class ProgressTests(unittest.TestCase):
         self.assertIn('50/100 bytes', lines[-1])
         self.assertNotIn('100.0%', lines[-1])
         self.assertIn('ETA', lines[1])
+        self.assertTrue(lines[1].startswith('[########--------]'))
         self.assertNotIn('\r', output.getvalue())
         self.assertNotIn('\x1b', output.getvalue())
 
@@ -52,6 +53,21 @@ class ProgressTests(unittest.TestCase):
         self.assertIn('3 files', text)
         self.assertNotIn('%', text)
         self.assertNotIn('ETA', text)
+
+    def test_batch_estimate_measures_new_work_and_omits_single_file_eta(self):
+        output, clock = io.StringIO(), Clock()
+        with reporting(stream=output, clock=clock):
+            with phase('Evaluating catalogue', unit='rows', batch=True) as task:
+                clock.now = 10
+                task.update(75, total=100)
+                clock.now = 15
+                task.update(80)
+            with phase('Hashing clip', total=100, unit='bytes') as task:
+                clock.now = 20
+                task.update(50)
+        text = output.getvalue()
+        self.assertIn('ETA ~20s', text)
+        self.assertNotIn('ETA', '\n'.join(line for line in text.splitlines() if 'Hashing clip' in line))
 
     def test_failed_and_interrupted_phases_do_not_finish_successfully(self):
         for error, status in ((ValueError('bad input'), 'failed'), (KeyboardInterrupt(), 'interrupted')):
