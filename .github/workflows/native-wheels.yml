@@ -31,7 +31,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.revision || github.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Load the installer from the workflow revision when releasing older commits.
+      - name: Install FFmpeg
+        run: bash .github/scripts/install-ffmpeg.sh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.revision != '' && inputs.revision != github.sha
+        with:
+          ref: ${{ inputs.revision }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python313
@@ -42,20 +50,13 @@ jobs:
         with:
           python-version: '3.14'
           update-environment: false
-      - name: Install build and codec tools
+      - name: Install build tools
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --require-hashes -r requirements-build.txt
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.99.1 --profile minimal
           rustup override set 1.99.1
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y ffmpeg
-          else
-            brew install ffmpeg
-            echo "$(brew --prefix ffmpeg)/bin" >> "$GITHUB_PATH"
-          fi
       - name: Build complete source distribution
         id: source
         run: |

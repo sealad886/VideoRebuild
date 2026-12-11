@@ -25,14 +25,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Install FFmpeg (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install ffmpeg
-          echo "$(brew --prefix ffmpeg)/bin" >> "$GITHUB_PATH"
+      - name: Install FFmpeg
+        run: bash .github/scripts/install-ffmpeg.sh
       - name: Runtime evidence
         run: |
           python --version
