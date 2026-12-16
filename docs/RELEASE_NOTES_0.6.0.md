@@ -7,23 +7,13 @@ under the project's pre-1.0 policy.
 
 ## TUI progress and recovery resume
 
-The read-only TUI watch screen reports actual phase progress.
-
-- Show actual completed/total counts and units for reported phases.
-- Keep unknown, empty or inconsistent totals indeterminate.
-- Retain observed work and outcomes for interrupted, failed and limited phases.
-- Mark stale and historical observations, suppressing their ETA.
-- Label fresh byte-phase ETAs as estimates based on the phase-average rate.
-- Keep overall recovery completion and ETA unknown; historical job counts
-  never provide an overall percentage.
-- Bound observation to recent logs and events without reading attempt history
-  or media. Closing watch mode leaves recovery running.
-
-Existing case data and log formats require no migration. The viewer can observe
-an already running recovery without restarting it. Recovery matching, source
-reads, validation and second-tier defaults are unchanged by this TUI update.
-Existing logs have no unique phase IDs; the viewer reports only phase evidence
-available in its bounded log tail and does not invent missing parent totals.
+- Launch reviewed jobs in the background and reattach the read-only watch as needed.
+- Save the run plan, current step, batch counters, outcome, and resume commands
+  on the case volume.
+- Show scoped progress bars and estimated time remaining for measured batches.
+  Open-ended searches show an indeterminate bar and the observed count.
+- Use bounded status and log reads to monitor both new and existing cases.
+  Existing cases require no migration.
 
 Recovery resume also gains targeted restoration of missing generated files:
 

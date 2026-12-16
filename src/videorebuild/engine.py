@@ -328,9 +328,11 @@ def _tier_eligible(movie, mapping, pool):
                for sid, offset, length in source_ranges(movie, mapping))
 
 
-def _search_scope(case):
+def _search_scope(case: dict):
     value = getattr(case, '_search_tiers', None)
-    if value is not None and value['searched'] == [1]:
+    if not isinstance(value, dict) or not value:
+        return None
+    if value is not None and value.get('searched') == [1]:
         value['second_tier_unsearched'] = case._candidate_tiers.has_recovered
     return value
 
@@ -1382,7 +1384,7 @@ def deep_search(case: Case, movies: list[Movie] | _DeferredMovies, pool: ReaderP
         lengths = frozenset(lengths | catalogue)
         case._structural_catalogue_lengths = lengths
     with ExitStack() as stack:
-        with phase('Deep structural index', unit='bytes') as task:
+        with phase('Deep structural index', unit='bytes', batch=True) as task:
             discovery, discovery_stats = stack.enter_context(
                 postings(case, base_pool, lengths, _anchor_locations, opt, task))
         certificates = None
@@ -1453,7 +1455,7 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
         certified = {key: profile for key, group in groups.items()
                      if isinstance(group, Group) and (profile := group.sample_profile()) is not None}
         if complete_index and (pending_profiles := set(certified.values()) - certificates.ready):
-            with phase('Deep sample framing', unit='locations') as task:
+            with phase('Deep sample framing', unit='locations', batch=True) as task:
                 certificates.prepare(pending_profiles, task)
     for key, anchors in requirements.items():
         if key not in certified:
@@ -1556,7 +1558,7 @@ def _deep_batch(case: Case, movies: list[Movie], pool: ReaderPool, tools: dict,
         available = (sum(length for sid in pool.sources for _, length in pool.available_ranges(sid))
                      if discovery is None else None)
         label = 'Deep search available bytes' if discovery is None else 'Deep anchor associations'
-        with phase(label, total=available, unit='bytes' if discovery is None else 'locations') as scan_task:
+        with phase(label, total=available, unit='bytes' if discovery is None else 'locations', batch=True) as scan_task:
             if discovery is None:
                 locations = ((sid, at, nominations.get(length, ())) for sid, at, length in
                              _anchor_locations(pool, max(anchor_lengths)+4, nominations.__contains__, opt, state, scan_task))
@@ -2105,7 +2107,7 @@ def recover(case: Case, opt: Options, limit: int | None = None, retry: bool = Fa
     processed = 0
     catalogue_complete = True
     resumed_preliminary = 0
-    with phase('Ordinary catalogue jobs visited', unit='jobs') as jobs_task, ReaderPool(sources,physical_sources=case.physical_sources(), allocation_scope=allocation_scope) as pool, _search_store(case) as pending, ExitStack() as indexed, _OrdinaryResume(case, run_key, opt.deep, retry) as resume:
+    with ReaderPool(sources,physical_sources=case.physical_sources(), allocation_scope=allocation_scope) as pool, _search_store(case) as pending, ExitStack() as indexed, _OrdinaryResume(case, run_key, opt.deep, retry) as resume:
         # Snapshot only selected identities on disk, then load one metadata
         # BLOB at a time with a completed point query. Streaming the case SELECT
         # through attempt writes pins its WAL for the entire recovery.
@@ -2144,13 +2146,19 @@ def recover(case: Case, opt: Options, limit: int | None = None, retry: bool = Fa
                 if anchor is not None:
                     profiles.add(anchor)
             origins.prepare(profiles)
+        selected = pending.execute('SELECT COUNT(*) FROM selected').fetchone()[0]
+        jobs_task = indexed.enter_context(phase('Ordinary catalogue rows visited', total=selected, unit='rows', batch=True))
+
+        def visited_row():
+            jobs_task.advance(processed_movies=processed, resumed_preliminary=resumed_preliminary, **resume.counts())
+
         for (digest,) in pending.execute('SELECT digest FROM selected ORDER BY digest'):
             row = case.db.execute('''SELECT m.*,r.status AS old_status,r.detail AS old_detail FROM movies m
                   LEFT JOIN jobs r ON r.kind='ordinary' AND r.key=m.digest WHERE m.digest=?''', (digest,)).fetchone()
             if not any(base_pool.permits(location['source_id'], location['offset'], location['size'])
                        for location in case.db.execute('SELECT source_id,offset,size FROM atoms WHERE movie_digest=?', (row['digest'],))):
+                visited_row()
                 continue
-            jobs_task.advance(processed_movies=processed, resumed_preliminary=resumed_preliminary, **resume.counts())
             old_detail = json.loads(row['old_detail']) if row['old_detail'] else {}
             saved = resume.get(digest)
             if saved is not None and old_detail.get('run_key') != run_key:
@@ -2180,11 +2188,13 @@ def recover(case: Case, opt: Options, limit: int | None = None, retry: bool = Fa
                             deep_search(case, [movie], tiers.view(('ordinary', digest)), tools, opt, run_key, incomplete=incomplete)
                         else:
                             deferred.add(digest)
+                        visited_row()
                         continue
                     if saved['state'] != 'preliminary_retry':
                         _verify_job_artifacts(case, base_pool, digest, old_detail)
                         pending.execute('INSERT OR IGNORE INTO visited_movies VALUES(?)', (digest,))
                         resumed_preliminary += 1
+                        visited_row()
                         continue
             if old_detail.get('run_key') == run_key:
                 if (not (saved and saved['state'] == 'preliminary_retry') and
@@ -2192,6 +2202,7 @@ def recover(case: Case, opt: Options, limit: int | None = None, retry: bool = Fa
                     _verify_job_artifacts(case, base_pool, digest, old_detail)
                     if row['old_status'] in {'matched', 'reconstructed'}:
                         resume.verified(digest)
+                    visited_row()
                     continue
             if limit is not None and processed >= limit:
                 catalogue_complete = False
@@ -2201,10 +2212,12 @@ def recover(case: Case, opt: Options, limit: int | None = None, retry: bool = Fa
             resume.context(1, 'preliminary', bool(old_detail.get('outputs') or old_detail.get('historical_publications')))
             if row['error']:
                 _scoped_result(case, row['digest'], 'unsupported', {'run_key': run_key, 'reason': row['error'], 'search_tiers': dict(_search_scope(case))})
+                visited_row()
                 continue
             movie = parse_movie(row['data'])
             if movie.media_size > opt.max_output_bytes:
                 _scoped_result(case, movie.digest, 'search_limited', {'run_key': run_key, 'reason': 'output_size_budget', 'search_tiers': dict(_search_scope(case))})
+                visited_row()
                 continue
             LOG.info('Matching %s: %d chunks, %.2f MiB media', movie.digest[:12], len(movie.chunks), movie.media_size / 1024**2)
             owner_pool = tiers.view(('ordinary', movie.digest))
@@ -2224,6 +2237,9 @@ def recover(case: Case, opt: Options, limit: int | None = None, retry: bool = Fa
                     deep_search(case, [movie], owner_pool, tools, opt, run_key, incomplete=incomplete)
                 else:
                     deferred.add(movie.digest)
+            visited_row()
+        if not catalogue_complete:
+            jobs_task.outcome('limited', detail='pending-job limit reached')
         if deferred:
             resume.context(1, 'deep')
             deep_search(case, deferred, pool, tools, opt, run_key, incomplete=incomplete)

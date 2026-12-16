@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import time
 
+from .run_status import read_run_status
 from .storage import SCHEMA
 from .tui_progress import progress_observations
 
@@ -32,7 +34,7 @@ def _path(value: str, label: str) -> Path:
         raise ValueError(f'{label} is required')
     if any(ord(character) < 32 for character in value):
         raise ValueError(f'{label} contains a control character')
-    return Path(value).expanduser()
+    return Path(value).expanduser().absolute()
 
 
 def build_arguments(settings: Settings, action: str) -> list[str]:
@@ -84,11 +86,12 @@ def _display(value: str) -> str:
 
 
 def _tail(path: Path, lines: int = 12) -> tuple[list[str], float | None]:
-    if path.is_symlink():
-        raise ValueError('Refusing a symlinked case log')
     try:
-        with path.open('rb') as stream:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('Case log must be a regular file')
             start = max(0, info.st_size - 65536)
             stream.seek(start)
             data = stream.read(65536)
@@ -100,6 +103,10 @@ def _tail(path: Path, lines: int = 12) -> tuple[list[str], float | None]:
         return [_display(value) for value in values[-lines:]], info.st_mtime
     except FileNotFoundError:
         return [], None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError('Refusing a symlinked case log') from error
+        raise
 
 
 def snapshot(case: str | Path) -> dict:
@@ -112,8 +119,7 @@ def snapshot(case: str | Path) -> dict:
     root = Path(case).expanduser().absolute()
     result = {'case': str(root), 'error': None, 'busy': None, 'jobs': {},
               'sources': None, 'free_bytes': None, 'log_lines': [],
-              'log_mtime': None, 'progress': [],
-              'progress_note': 'Phase work only; overall recovery total and ETA are unknown.',
+              'log_mtime': None, 'progress': [], 'run': None,
               'report_path': str(root / 'reports' / 'index.html')}
     errors = []
     progress_lines = []
@@ -195,12 +201,22 @@ def snapshot(case: str | Path) -> dict:
     except (OSError, ValueError, sqlite3.Error) as error:
         errors.append(str(error))
     finally:
-        if lock is not None:
-            if locked:
-                fcntl.flock(lock, fcntl.LOCK_UN)
-            lock.close()
-    result['progress'], result['progress_note'] = progress_observations(
-        progress_lines, busy=result['busy'], now=time.time(),
-        run_started=run_started)
+        try:
+            result['run'] = read_run_status(root)
+        except (OSError, ValueError) as error:
+            errors.append(str(error))
+        finally:
+            if lock is not None:
+                if locked:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.close()
+    run = result['run']
+    current = result['busy']
+    if run is not None:
+        progress_lines = run['batches']
+        run_started = None
+        current = current and run['state'] == 'running'
+    result['progress'] = progress_observations(progress_lines, busy=current, now=time.time(),
+                                               run_started=run_started, batches_only=True)
     result['error'] = '; '.join(errors) if errors else None
     return result

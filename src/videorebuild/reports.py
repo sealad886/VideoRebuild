@@ -44,7 +44,7 @@ def report(case: Case) -> dict:
     with phase('Writing summary report', total=1, unit='files') as task:
         write_json(case.root/'reports'/'summary.json', overview)
         task.advance()
-    with phase('Writing JSON catalogue', total=overview['processed']+source[0], unit='records') as task, atomic_text(case.root/'reports'/'results.json') as stream:
+    with phase('Writing JSON catalogue', total=overview['processed']+source[0], unit='records', batch=True) as task, atomic_text(case.root/'reports'/'results.json') as stream:
         stream.write('{"summary":'+json.dumps(overview)+',"jobs":[')
         for index, job in enumerate(case.get_jobs()):
             if index:
@@ -62,7 +62,7 @@ def report(case: Case) -> dict:
         for row in case.db.execute("SELECT detail FROM events WHERE kind='blocked_mapping' ORDER BY id"):
             stream.write(row['detail']+'\n')
             task.advance()
-    with phase('Writing CSV catalogue', total=overview['processed'], unit='jobs') as task, atomic_text(case.root/'reports'/'results.csv') as stream:
+    with phase('Writing CSV catalogue', total=overview['processed'], unit='jobs', batch=True) as task, atomic_text(case.root/'reports'/'results.csv') as stream:
         writer = csv.writer(stream)
         writer.writerow(['kind', 'key', 'status', 'outputs', 'reason', 'searched_tiers', 'second_tier_unsearched', 'historical_outputs'])
         for job in case.get_jobs():
@@ -70,7 +70,7 @@ def report(case: Case) -> dict:
                              job['detail'].get('reason', ''), *_search_scope(job['detail']),
                              ';'.join(_outputs({'outputs': job['detail'].get('historical_outputs', [])}))])
             task.advance()
-    with phase('Writing HTML catalogue', total=overview['processed'], unit='jobs') as task, atomic_text(case.root/'reports'/'index.html') as stream:
+    with phase('Writing HTML catalogue', total=overview['processed'], unit='jobs', batch=True) as task, atomic_text(case.root/'reports'/'index.html') as stream:
         stream.write('<!doctype html><html lang="en"><meta charset="utf-8">'
                      '<meta name="viewport" content="width=device-width"><title>VideoRebuild case</title>'
                      '<style>body{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:1rem}'

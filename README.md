@@ -99,11 +99,11 @@ Path fields open a filesystem browser:
 
 Directories appear before files. On macOS, mounted volumes are under `/Volumes`. Browsing records your selection without creating directories or changing files; the recovery command creates a new case when started.
 
-A running operation uses the same CLI, case lock, progress reporting and interruption handling as a direct command. The **watch** screen reads logs, counts, lock state and available output space. It refreshes automatically, and closing it leaves the recovery process running. An allocation map applies to **recover existing index**; the menu rejects it for scan actions.
+A confirmed job starts in a separate background process and opens the run monitor. **Q** detaches the watch and returns to the menu. Quitting the TUI or closing the terminal leaves the job running. The TUI prints the commands to reopen the watch and resume interrupted work when it exits. Press **C** in the monitor to see those commands while the TUI is open.
 
-Watch progress bars show **work reported for a named phase**, with its actual count and unit. A byte-scan percentage describes bytes examined in that scan; a per-file hashing percentage describes that file. Neither is an overall recovery percentage. Phases without a known positive total show an indeterminate indicator and the observed count. Historical job totals are displayed separately, since jobs can be retried or re-evaluated.
+The worker keeps the plan, current step, most recent batch progress, outcome, and reconnect commands in `CASE/run-status.json`. Reopening the monitor reads that file and refreshes automatically. Open `CASE/reports/index.html` to review individual recording outcomes. Use an allocation map with **Recover existing index** after the inputs have been indexed.
 
-Interrupted, failed and limited phases retain their observed progress. A finished phase does not establish that recovery has completed or that every recording was recovered. Old observations and observations without a confirmed writer are labelled accordingly. Any displayed ETA is an estimate for that byte phase based on its average rate; it is withheld for stale or historical observations. `--no-progress` hides the watch progress bars.
+Each bar describes its named batch, such as catalogue evaluations, indexed initialization locations, or deep sample framing. ETA estimates the remaining work in that batch once a total and a measured rate are available. Open-ended searches show the observed count and an indeterminate bar. The run plan tracks completed and pending stages, and historical case-job counts reflect all runs. `--no-progress` hides the monitor bars and suppresses CLI progress messages.
 
 ## Input evidence and permitted ranges
 
@@ -240,7 +240,7 @@ Candidate, padding, hit, assembly, anchor-check and fragmented-start cutoffs are
 
 `CASE/reports/index.html` is the main report. JSON and CSV exports contain typed jobs, results, provenance and validation/search scope; the main machine-readable export is `CASE/reports/results.json`. Per-output sidecars preserve assembly details.
 
-Progress on stderr and in `CASE/run.log` includes phase, work counts, elapsed time and byte throughput. Known totals include an estimated remaining time. Use `--no-progress` to suppress progress feedback while retaining errors and warnings. A completed command or quiet log does not mean every recording was recovered; inspect result statuses and the owning process's exit code.
+Progress on stderr and in `CASE/run.log` includes phases, work counts, elapsed time, and byte throughput. Named batches show an estimated remaining time once the total and processing rate are known. Use `--no-progress` to suppress progress messages while retaining errors and warnings. Check report statuses for the outcome of each recording.
 
 ```bash
 videorebuild tui --case /healthy/case --watch

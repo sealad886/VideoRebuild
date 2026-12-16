@@ -86,7 +86,10 @@ removed or changed during the run. Detected changes make the comparison
 incomplete; a represented result whose source changed returns to the attention
 list. Re-run after new recovery exports or transfers arrive.
 
-Progress is written to standard error. Supply `--no-progress` to suppress it. The command prints the summary and report locations on standard output.
+Progress is written to standard error. Comparison phases with known file counts
+show progress bars. A running phase with a measured processing rate shows an
+ETA for its remaining set. Supply `--no-progress` to suppress progress. The
+command prints the summary and report locations on standard output.
 
 | Exit status | Meaning |
 | --- | --- |

@@ -2,17 +2,19 @@
 from pathlib import Path
 import io
 import os
-import sqlite3
+import shlex
 import struct
+import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from videorebuild import cli, tui
-from videorebuild.progress import phase
+from videorebuild.run_status import read_run_status
 from videorebuild.tui_model import Settings
-from videorebuild.storage import Case, scan_logical
+from videorebuild.storage import Case
 from test_deep_witnesses import structural_movie
 
 
@@ -151,98 +153,124 @@ class TerminalInterfaceTests(unittest.TestCase):
         snapshot.assert_called_once_with('/case')
         execute.assert_not_called()
 
-    def test_foreground_execution_restores_terminal_after_cli_failure(self):
-        app = self.app()
-        calls = []
-        app.terminal.def_prog_mode = lambda: calls.append('save')
-        app.terminal.endwin = lambda: calls.append('leave')
-        app.terminal.reset_prog_mode = lambda: calls.append('restore')
-        with patch.object(cli, 'main', side_effect=OSError('output unavailable')), \
-             patch('sys.stdout', io.StringIO()):
-            with self.assertRaises(OSError):
-                app.execute(['recover', '--case', '/case'])
-        self.assertEqual(calls, ['save', 'leave', 'restore'])
-
-    def test_foreground_handoff_preserves_progress_preference(self):
-        def recover(args, feedback, argv):
-            self.assertEqual(args.command, 'recover')
-            with phase('Synthetic recovery', total=1) as work:
-                work.advance()
-            return 0
-
-        def foreground(app):
+    def test_background_handoff_uses_independent_cli_and_prints_commands(self):
+        def launch(app):
             app.launch('recover')
+            self.assertTrue(app.watching)
             return 0
 
         term = terminal()
         term.wrapper = lambda callback: callback(Screen())
-        term.def_prog_mode = term.endwin = term.reset_prog_mode = lambda: None
         for arguments in (['--no-progress', 'tui'], ['tui', '--no-progress'], ['tui']):
             with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as directory:
                 (Path(directory) / 'case.sqlite3').touch()
-                output, errors = io.StringIO(), io.StringIO()
+                output = io.StringIO()
                 with patch.dict('sys.modules', {'curses': term}), \
                      patch('sys.stdin.isatty', return_value=True), \
                      patch('sys.stdout', output), patch.object(output, 'isatty', return_value=True), \
-                     patch('sys.stderr', errors), patch('builtins.input', return_value=''), \
-                     patch.object(tui.Application, 'loop', autospec=True, side_effect=foreground), \
+                     patch.object(tui.Application, 'loop', autospec=True, side_effect=launch), \
                      patch.object(tui.Application, 'review', return_value=True), \
                      patch.object(tui, 'snapshot', return_value={'busy': False}), \
-                     patch.object(cli, '_execute', side_effect=recover) as recovery:
+                     patch.object(cli, '_execute') as in_process, \
+                     patch.object(tui.subprocess, 'Popen') as popen:
+                    popen.return_value.poll.return_value = None
                     self.assertEqual(cli.main([*arguments, '--case', directory]), 0)
-                recovery.assert_called_once()
-                self.assertEqual('Progress:' in errors.getvalue(), '--no-progress' not in arguments)
+                in_process.assert_not_called()
+                popen.assert_called_once()
+                argv = popen.call_args.args[0]
+                self.assertIn('recover', argv)
+                self.assertEqual('--no-progress' in argv, '--no-progress' in arguments)
+                self.assertTrue(popen.call_args.kwargs['start_new_session'])
+                self.assertEqual(popen.call_args.kwargs['stdin'], tui.subprocess.DEVNULL)
+                self.assertEqual(popen.call_args.kwargs['stdout'], tui.subprocess.DEVNULL)
+                lines = output.getvalue().splitlines()
+                self.assertEqual(shlex.split(lines[-1]), argv)
+                self.assertEqual(shlex.split(lines[lines.index('Watch again') + 1])[-1],
+                                 '--no-progress' if '--no-progress' in arguments else '--watch')
 
-    def test_foreground_recovery_keeps_search_storage_in_each_selected_case(self):
+    def test_worker_finishes_canonical_run_after_watch_closes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             ambient = root / 'ambient-temp'
             ambient.mkdir()
             movie = structural_movie([1000], [8])
-            source = root / 'source.bin'
+            source = root / 'source $(literal).bin'
             source.write_bytes(movie.data + bytes(992 - len(movie.data)) +
                                struct.pack('>I4s', 16, b'mdat') + b'\0\0\0\x04\x65ABC')
             original = source.read_bytes()
-            connect = sqlite3.connect
-            for name in ('first-case', 'second-case'):
-                case_root = root / name
-                with Case(case_root) as case:
-                    scan_logical(case, case.register_source(source))
-                search_paths = []
-
-                def observe_connection(*args, **kwargs):
-                    connection = connect(*args, **kwargs)
-                    filename = connection.execute('PRAGMA database_list').fetchone()[2]
-                    if filename and Path(filename) != case_root / 'case.sqlite3':
-                        search_paths.append(Path(filename))
-                    return connection
-
-                app = self.app(settings=Settings(case=str(case_root)))
-                app.terminal.def_prog_mode = app.terminal.endwin = app.terminal.reset_prog_mode = lambda: None
-                with self.subTest(case=name), \
-                     patch.dict(os.environ, {'TMPDIR': str(ambient)}), \
-                     patch.object(tempfile, 'tempdir', str(ambient)), \
-                     patch.object(sqlite3, 'connect', side_effect=observe_connection), \
-                     patch.object(app, 'review', return_value=True), \
-                     patch('builtins.input', return_value=''), \
-                     patch('sys.stdout', io.StringIO()), patch('sys.stderr', io.StringIO()):
-                    environment = dict(os.environ)
-                    app.launch('recover')
-                    self.assertEqual(dict(os.environ), environment)
-                self.assertTrue(search_paths, 'Foreground recovery did not open search storage')
-                self.assertTrue(all(path.is_relative_to(case_root / 'work') for path in search_paths))
-                ephemeral = [path for path in search_paths if path.parent.name.startswith('videorebuild-search-')]
-                durable = [path for path in search_paths if path.parent.name == 'structural-index']
-                self.assertTrue(ephemeral)
-                self.assertTrue(durable)
-                self.assertTrue(all(not path.exists() for path in ephemeral))
-                self.assertTrue(all(path.is_file() for path in durable))
-                self.assertEqual(list(ambient.iterdir()), [])
-                with Case(case_root) as case:
-                    job = case.job('ordinary', movie.digest)
-                    self.assertEqual(job['status'], 'reconstructed')
-                    self.assertFalse(job['detail']['decode_checked'])
+            case_root = root / 'fixture case'
+            app = self.app(settings=Settings(case=str(case_root), input=str(source)))
+            with patch.dict(os.environ, {'TMPDIR': str(ambient)}), \
+                 patch.object(app, 'review', return_value=True), patch('sys.stdout', io.StringIO()):
+                environment = dict(os.environ)
+                app.launch('run')
+                worker, _ = app.workers[str(case_root)]
+                app.finish()
+                self.assertEqual(dict(os.environ), environment)
+                self.assertEqual(worker.wait(timeout=20), 0)
+            run = read_run_status(case_root)
+            self.assertEqual(run['pid'], worker.pid)
+            self.assertEqual(run['plan'], ['Index inputs', 'Evaluate recordings (deep)', 'Write case reports'])
+            self.assertEqual(run['state'], 'completed')
+            self.assertTrue(run['detached'])
+            self.assertIn(str(source), run['argv'])
+            self.assertTrue((case_root / 'reports' / 'index.html').is_file())
+            self.assertTrue(list((case_root / 'work' / 'structural-index').glob('*.sqlite3')))
+            self.assertFalse(list((case_root / 'work').glob('videorebuild-search-*')))
+            self.assertEqual(list(ambient.iterdir()), [])
+            with Case(case_root) as case:
+                job = case.job('ordinary', movie.digest)
+                self.assertEqual(job['status'], 'reconstructed')
+                self.assertFalse(job['detail']['decode_checked'])
             self.assertEqual(source.read_bytes(), original)
+
+    def test_printed_watch_command_uses_same_runtime_without_pythonpath(self):
+        env = dict(os.environ)
+        env.pop('PYTHONPATH', None)
+        with tempfile.TemporaryDirectory() as directory:
+            command = tui.watch_command(Path(directory) / 'case with spaces')
+            result = subprocess.run([*shlex.split(command), '--help'], cwd=directory,
+                                    env=env, capture_output=True, text=True, timeout=15, check=True)
+        self.assertIn('launch a background job', ' '.join(result.stdout.split()))
+
+    def test_failed_start_exposes_worker_error_without_creating_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = root / 'inside input'
+            app = self.app(settings=Settings(case=str(case), input=str(root)))
+            with patch.object(app, 'review', return_value=True):
+                app.launch('scan')
+            worker, _ = app.workers[str(case)]
+            self.assertEqual(worker.wait(timeout=15), 2)
+            app.reap_workers()
+            app.draw_watch(tui.snapshot(case))
+            self.assertIn('Launch failed', app.screen.lines.values())
+            self.assertIn('Case and input directories',
+                          '\n'.join(app.screen.lines.values()))
+            self.assertFalse(case.exists())
+
+    def test_reap_workers_reads_final_stderr_line(self):
+        app = self.app()
+        worker = SimpleNamespace(poll=lambda: 2, pid=123)
+        errors = tempfile.TemporaryFile()
+        errors.write(b'x' * 5000 + b'\nFinal traceback line')
+        app.workers['/case'] = worker, errors
+        app.reap_workers()
+        self.assertEqual(app.launch_errors['/case'], (123, 'Final traceback line'))
+
+    def test_watch_failure_message_is_wrapped_and_plan_remains_visible(self):
+        observed = self.progress_snapshot()
+        observed['run']['message'] = 'Failure reason ' + ('word ' * 40)
+        app = self.app(size=(24, 40))
+        app.draw_watch(observed)
+        text = '\n'.join(app.screen.lines.values())
+        for line in app.screen.lines.values():
+            self.assertLessEqual(len(line), 37)
+        self.assertIn('Failure reason', text)
+        self.assertIn(' ...', text)
+        self.assertIn('Run plan', text)
+        self.assertIn('[x] Index inputs', text)
+        self.assertIn(' >  Evaluate recordings', text)
 
     def test_display_removes_terminal_control_sequences(self):
         app = self.app()
@@ -255,11 +283,14 @@ class TerminalInterfaceTests(unittest.TestCase):
                     'jobs': {'ordinary/reconstructed': 12}, 'sources': 30,
                     'free_bytes': 4096, 'log_lines': ['work continues'],
                     'log_mtime': None, 'report_path': '/case/reports/index.html',
-                    'progress_note': 'Measured phase work; overall total unknown.',
+                    'run': {'plan': ['Index inputs', 'Evaluate recordings', 'Write case reports'],
+                            'stage': 1, 'state': 'running', 'pid': 123, 'updated': time.time(),
+                            'message': '', 'cwd': '/', 'argv': ['run', '--case', '/case'],
+                            'detached': True},
                     'progress': [{'label': 'Deep structural indexing', 'status': 'running',
                                   'completed': 250, 'total': 1000, 'unit': 'bytes',
                                   'elapsed_seconds': 5.0, 'fraction': 0.25,
-                                  'eta_seconds': 15.0, 'eta_basis': 'phase_average',
+                                  'eta_seconds': 15.0,
                                   'historical': False, 'stale': False}]}
         observed.update(changes)
         return observed
@@ -269,7 +300,8 @@ class TerminalInterfaceTests(unittest.TestCase):
         app.draw_watch(self.progress_snapshot())
         text = '\n'.join(app.screen.lines.values())
         for expected in ('Deep structural indexing', '250/1,000 bytes', '25.0%', '#',
-                         'running', 'phase-average', 'overall total unknown'):
+                         'Running in background', 'ETA ~15s for this batch',
+                         '[x] Index inputs', ' >  Evaluate recordings', '[ ] Write case reports'):
             self.assertIn(expected, text)
         self.assertNotIn('100.0%', text)
         self.assertNotIn('Recovery complete', text)
@@ -280,9 +312,9 @@ class TerminalInterfaceTests(unittest.TestCase):
         app = self.app()
         app.draw_watch(observed)
         text = '\n'.join(app.screen.lines.values())
-        self.assertIn('250/? bytes', text)
+        self.assertIn('250 bytes', text)
         self.assertIn('total unknown', text)
-        self.assertIn('???', text)
+        self.assertIn('.....', text)
         self.assertNotIn('%', text)
         self.assertNotIn('ETA', text)
 
@@ -292,9 +324,9 @@ class TerminalInterfaceTests(unittest.TestCase):
         app = self.app()
         app.draw_watch(observed)
         text = '\n'.join(app.screen.lines.values())
-        for expected in ('25.0%', 'interrupted', 'historical', 'STALE', 'completion unverified'):
+        for expected in ('25.0%', 'saved interrupted', 'Interrupted / last saved state'):
             self.assertIn(expected, text)
-        self.assertNotIn('Phase ETA', text)
+        self.assertNotIn('ETA', text)
         self.assertNotIn('100.0%', text)
 
     def test_incomplete_fraction_never_rounds_up_to_complete(self):
@@ -312,7 +344,7 @@ class TerminalInterfaceTests(unittest.TestCase):
         text = '\n'.join(app.screen.lines.values())
         self.assertNotIn('Deep structural indexing', text)
         self.assertNotIn('25.0%', text)
-        self.assertIn('Recorded jobs', text)
+        self.assertIn('Case jobs', text)
 
     def test_watch_progress_fits_resize_without_overwriting_footer(self):
         observed = self.progress_snapshot()
@@ -323,10 +355,10 @@ class TerminalInterfaceTests(unittest.TestCase):
                 app.draw_watch(observed)
                 height, width = size
                 self.assertTrue(all(len(text) <= width - 3 for text in app.screen.lines.values()))
-                self.assertIn('R:', app.screen.lines[height - 2])
+                self.assertIn('Q Detach', app.screen.lines[height - 2])
                 self.assertTrue(all(row < height - 1 for row in app.screen.lines))
                 if height >= 18:
-                    self.assertIn('writer lock held', app.screen.lines[5])
+                    self.assertIn('Running in background', app.screen.lines[3])
                     self.assertIn('25.0%', '\n'.join(app.screen.lines.values()))
 
     def test_small_terminal_can_exit(self):

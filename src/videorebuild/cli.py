@@ -18,6 +18,7 @@ from .engine import Options
 from .storage import Case, SafetyError
 from .reports import report
 from .progress import reporting
+from .run_status import RunStatus, STARTUP_DIAGNOSTICS
 from .validate import doctor
 
 LOG = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ def parser() -> argparse.ArgumentParser:
     comparison.add_argument('--visual', action='store_true', help='Also suggest visually similar videos using FFmpeg; suggestions require review')
     comparison.add_argument('--timeout', type=positive_float, default=60.0, help='Seconds per visual FFmpeg subprocess (default: 60)')
     terminal = subs.add_parser('tui', help='Open keyboard-driven recovery menus or watch an existing case read-only',
-        description='Keyboard-driven recovery menus. Review a command before running it, or watch a case without controlling its process.',
+        description='Keyboard-driven recovery menus. Review and launch a background job, or watch an existing case.',
         epilog='Examples: videorebuild tui; videorebuild tui --case /healthy/case --watch. Use arrow keys and Enter; Q returns or quits.')
     terminal.add_argument('--case', type=Path, help='Case/output folder to prefill')
     terminal.add_argument('--watch', action='store_true', help='Open the read-only case viewer directly; requires --case')
@@ -111,8 +112,23 @@ def main(argv: list[str] | None = None) -> int:
         return _execute(args, feedback, effective_argv)
 
 
+def _case_steps(case, args):
+    if args.command in ('scan', 'run'):
+        from .workflow import intake
+        yield 'Index inputs', lambda: intake(case, args)
+    if args.command in ('recover', 'run'):
+        from .workflow import reconstruct
+        label = 'Evaluate recordings (deep)' if args.deep else 'Evaluate recordings'
+        yield label, lambda: reconstruct(case, args)
+    if args.command == 'salvage':
+        from .ordinary_salvage import salvage_ordinary
+        yield 'Evaluate mapped recordings', lambda: salvage_ordinary(case, args.timeout, args.max_attempts, args.retry)
+    yield 'Write case reports', lambda: report(case)
+
+
 def _execute(args, feedback, argv: list[str]) -> int:
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', datefmt='%H:%M:%S')
+    detached = os.environ.pop(STARTUP_DIAGNOSTICS, None) == '1'
     if os.name != 'posix':
         print('ERROR: This release supports macOS and Linux; use WSL on Windows.', file=sys.stderr)
         return 2
@@ -156,6 +172,7 @@ def _execute(args, feedback, argv: list[str]) -> int:
                 if source == root or root in source.parents:
                     raise SafetyError('Source is inside the case directory')
         with Case(root) as case:
+            steps = list(_case_steps(case, args))
             logpath = root / 'run.log'
             if logpath.is_symlink() or (logpath.exists() and logpath.stat().st_nlink != 1):
                 raise SafetyError('Log path is a symlink')
@@ -165,6 +182,7 @@ def _execute(args, feedback, argv: list[str]) -> int:
             feedback.log = lambda message: handler.handle(logging.makeLogRecord({
                 'name': 'videorebuild.progress', 'levelno': logging.INFO, 'levelname': 'INFO',
                 'msg': message, 'args': ()}))
+            status = RunStatus(case.root, argv, [label for label, _ in steps])
             try:
                 handler.handle(logging.makeLogRecord({
                     'name': 'videorebuild.startup', 'levelno': logging.INFO, 'levelname': 'INFO',
@@ -174,19 +192,26 @@ def _execute(args, feedback, argv: list[str]) -> int:
                         'python_executable': sys.executable, 'python_version': sys.version,
                         'cwd': str(Path.cwd()), 'case': str(root),
                         'cli_origin': __file__, 'entrypoint': sys.argv[0]}), 'args': ()}))
-                if args.command in ('scan', 'run'):
-                    from .workflow import intake
-                    intake(case, args)
-                if args.command in ('recover', 'run'):
-                    from .workflow import reconstruct
-                    reconstruct(case, args)
-                if args.command == 'salvage':
-                    from .ordinary_salvage import salvage_ordinary
-                    salvage_ordinary(case, args.timeout, args.max_attempts, args.retry)
-                summary = report(case)
+                status.save(detached=detached)
+                if detached:
+                    # The launcher's temporary stderr holds only errors before the case log opens.
+                    with open(os.devnull, 'wb') as discard:
+                        os.dup2(discard.fileno(), 2)
+                feedback.batch = status.observe_batch
+                summary = None
+                for index, (_, step) in enumerate(steps):
+                    if index:
+                        status.step(index)
+                    result = step()
+                    if index < len(steps) - 1 or args.command == 'report':
+                        summary = result
+                status.save(state='completed')
                 print(json.dumps(summary, indent=2))
                 print(f'Report: {case.root / "reports" / "index.html"}')
             except BaseException as error:
+                state = 'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed'
+                status.save(state=state, message=str(error) if state == 'failed' else '')
+                feedback.batch = None
                 if isinstance(error, Exception):
                     # The outer error handler runs after this file handler closes.
                     # Save the reason here while keeping terminal reporting there.
@@ -199,6 +224,7 @@ def _execute(args, feedback, argv: list[str]) -> int:
                     LOG.warning('Could not refresh reports after interruption: %s', error)
                 raise
             finally:
+                feedback.batch = None
                 feedback.log = None
                 logging.getLogger().removeHandler(handler)
                 handler.close()

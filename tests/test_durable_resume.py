@@ -1,6 +1,7 @@
 """Durable recovery resumes skip finished stages without losing pending work."""
 from collections import Counter
 import hashlib
+import io
 import json
 from pathlib import Path
 import struct
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from videorebuild import engine
+from videorebuild.progress import reporting
 from videorebuild.storage import Case, SafetyError, scan_logical
 from videorebuild.ranges import AllocationScope
 from test_deep_witnesses import structural_movie
@@ -39,6 +41,16 @@ class DurableResumeTests(unittest.TestCase):
         for movie in movies:
             engine.finish(case, movie, [], movie.digest in incomplete,
                           'scattered_extents', run_key, {'tested_assemblies': 0})
+
+    def test_catalogue_progress_counts_completed_visits_with_a_pending_job_limit(self):
+        stream = io.StringIO()
+        with Case(self.case_path) as case, patch.object(engine, 'whole_payload', side_effect=self.whole_miss), \
+                patch.object(engine, 'deep_search', side_effect=self.complete_deep), reporting(stream=stream):
+            engine.recover(case, self.options, limit=1)
+            engine.recover(case, self.options)
+        catalogue = [line for line in stream.getvalue().splitlines() if 'Ordinary catalogue rows visited' in line]
+        self.assertTrue(any('limited | 1/3 rows' in line for line in catalogue))
+        self.assertTrue(any('finished | 3/3 rows' in line for line in catalogue))
 
     def test_interrupted_preliminary_pass_skips_completed_misses_with_retry(self):
         first_calls = []

@@ -8,13 +8,13 @@ STAMP = '2026-11-02 12:00:00,000'
 NOW = datetime.strptime(STAMP, '%Y-%m-%d %H:%M:%S,%f').timestamp()
 
 
-def record(label='Scanning image', status='running', count='25/100 bytes', elapsed=10, stamp=STAMP):
-    return f'{stamp} INFO Progress: {label} | {status} | {count} | elapsed {elapsed}s'
+def record(label='Deep sample framing', status='running', count='25/100 locations', elapsed=10, stamp=STAMP):
+    return f'{stamp} INFO Progress: {label} | {status} | {count} | elapsed {elapsed}s | batch | ETA ~30s'
 
 
 def observe(lines, **options):
     return progress_observations(lines, busy=options.pop('busy', True),
-                                 now=options.pop('now', NOW), **options)[0]
+                                 now=options.pop('now', NOW), **options)
 
 
 class ProgressObservationTests(unittest.TestCase):
@@ -24,7 +24,6 @@ class ProgressObservationTests(unittest.TestCase):
         self.assertEqual(value['total'], 100)
         self.assertEqual(value['fraction'], .25)
         self.assertEqual(value['eta_seconds'], 30)
-        self.assertEqual(value['eta_basis'], 'phase_average')
 
     def test_unknown_empty_and_overrun_totals_do_not_invent_percentages(self):
         for count, total in [('25 jobs', None), ('0/0 bytes', 0), ('101/100 bytes', 100)]:
@@ -51,13 +50,15 @@ class ProgressObservationTests(unittest.TestCase):
         self.assertEqual(value['status'], 'running')
         self.assertIsNone(value['eta_seconds'])
 
-    def test_only_fresh_writer_byte_phase_has_estimate(self):
+    def test_only_fresh_running_batches_have_an_estimate(self):
         for options in [{'busy': False}, {'busy': None}, {'now': NOW + 31}]:
             value = observe([record()], **options)[0]
             self.assertIsNone(value['eta_seconds'])
         self.assertTrue(observe([record()], busy=False)[0]['historical'])
         self.assertTrue(observe([record()], now=NOW + 31)[0]['stale'])
-        self.assertIsNone(observe([record(count='25/100 candidates')])[0]['eta_seconds'])
+        file_record = record('Hashing clip').split(' | batch')[0]
+        self.assertIsNone(observe([file_record])[0]['eta_seconds'])
+        self.assertEqual(observe([file_record], batches_only=True), [])
 
     def test_missing_record_timestamp_cannot_borrow_freshness_from_other_log_lines(self):
         line = record().split(' INFO ', 1)[1]
@@ -104,11 +105,10 @@ class ProgressObservationTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(observe([line]), [])
 
-    def test_note_never_claims_overall_completion(self):
-        values, note = progress_observations([record(status='finished', count='100/100 bytes')],
-                                            busy=False, now=NOW)
+    def test_finished_batch_is_historical_with_no_writer(self):
+        values = observe([record(status='finished', count='100/100 bytes')], busy=False)
         self.assertTrue(values[0]['historical'])
-        self.assertIn('overall recovery total and ETA are unknown', note)
+        self.assertIsNone(values[0]['eta_seconds'])
 
 
 if __name__ == '__main__':

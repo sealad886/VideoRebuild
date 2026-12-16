@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from videorebuild import engine
 from videorebuild.cli import parser
 from videorebuild.reports import report
 from videorebuild.storage import Case
@@ -13,6 +14,13 @@ from videorebuild.workflow import reconstruct
 
 
 class TierWorkflowTests(unittest.TestCase):
+    def test_search_scope_accepts_uninitialized_direct_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with Case(Path(directory)) as case:
+                self.assertIsNone(engine._search_scope(case))
+                case._search_tiers = {}
+                self.assertIsNone(engine._search_scope(case))
+
     def test_json_catalogue_preserves_empty_and_escaped_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
