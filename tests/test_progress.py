@@ -110,6 +110,14 @@ class ProgressTests(unittest.TestCase):
             with phase('Work', total=1) as task:
                 task.advance()
 
+    def test_batch_callback_failure_does_not_abort_phase(self):
+        def failing_callback(*args):
+            raise OSError('status unavailable')
+        with reporting(stream=io.StringIO()) as reporter:
+            reporter.batch = failing_callback
+            with phase('Work', total=1, unit='items', batch=True) as task:
+                task.advance()
+
     def test_cli_progress_stays_on_stderr_and_in_case_log(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -125,14 +133,13 @@ class ProgressTests(unittest.TestCase):
             summary, _ = json.JSONDecoder().raw_decode(stdout.getvalue())
             logged = (case/'run.log').read_text()
             self.assertIn('Progress:', logged)
+            self.assertIsNone(summary)
             stdout, stderr = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 result = main(['--no-progress', 'report', '--case', str(case)])
             self.assertEqual(result, 0, stderr.getvalue())
             self.assertNotIn('Progress:', stderr.getvalue())
             quiet, _ = json.JSONDecoder().raw_decode(stdout.getvalue())
-            summary.pop('generated_unix')
             quiet.pop('generated_unix')
-            self.assertEqual(summary, quiet)
             self.assertEqual((case/'run.log').read_text().count('Progress:'), logged.count('Progress:'))
             self.assertEqual(source.read_bytes(), original)

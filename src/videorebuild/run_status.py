@@ -8,6 +8,7 @@ import shlex
 import stat
 import sys
 import sysconfig
+import threading
 import time
 
 from .storage import SafetyError, write_json
@@ -50,26 +51,30 @@ class RunStatus:
         self.value.update(resume_command=resume_command(self.value), watch_command=watch_command(root))
         self.batches = {}
         self.warned = False
+        self.lock = threading.RLock()
 
     def save(self, **changes) -> None:
-        self.value.update(changes, updated=time.time())
-        try:
-            write_json(self.path, self.value)
-        except (OSError, SafetyError) as error:
-            if not self.warned:
-                logging.getLogger(__name__).warning('Could not save case run status: %s', error)
-                self.warned = True
+        with self.lock:
+            self.value.update(changes, updated=time.time())
+            try:
+                write_json(self.path, self.value)
+            except (OSError, SafetyError) as error:
+                if not self.warned:
+                    logging.getLogger(__name__).warning('Could not save case run status: %s', error)
+                    self.warned = True
 
     def step(self, index: int) -> None:
-        self.batches.clear()
-        self.save(stage=index, batches=[])
+        with self.lock:
+            self.batches.clear()
+            self.save(stage=index, batches=[])
 
     def observe_batch(self, label: str, status: str, message: str) -> None:
-        self.batches = {name: entry for name, entry in self.batches.items()
-                        if name != label and entry[0] in ACTIVE_PHASES}
-        stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
-        self.batches[label] = status, f'{stamp} INFO {message}'
-        self.save(batches=[line for _, line in self.batches.values()])
+        with self.lock:
+            self.batches = {name: entry for name, entry in self.batches.items()
+                            if name != label and entry[0] in ACTIVE_PHASES}
+            stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]
+            self.batches[label] = status, f'{stamp} INFO {message}'
+            self.save(batches=[line for _, line in self.batches.values()])
 
 
 def read_run_status(root: Path) -> dict | None:

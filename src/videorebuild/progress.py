@@ -123,7 +123,10 @@ class Phase:
                         if self.total and 0 <= self.completed <= self.total else None)
             meter = progress_bar(fraction, 16) + '  '
             if self.reporter.batch is not None:
-                self.reporter.batch(self.label, status, message)
+                try:
+                    self.reporter.batch(self.label, status, message)
+                except (OSError, ValueError):
+                    pass
         display = message.replace(estimate, f' | ETA ~{remaining_time(eta)}', 1) if estimate else message
         self.reporter.emit(message, meter=meter, display=display)
         self.last_emitted = now

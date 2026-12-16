@@ -10,6 +10,22 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'tools' / 'benchmark_rust_core.py
 
 
 class RustBenchmarkTests(unittest.TestCase):
+    def test_legacy_schema_accepts_discovery_reports_without_location_digests(self):
+        with tempfile.TemporaryDirectory() as root:
+            baseline = Path(root) / 'baseline.json'
+            report = Path(root) / 'current.json'
+            command = [sys.executable, str(SCRIPT), '--scenario', 'discovery-dense-1',
+                       '--trials', '2', '--output', str(report)]
+            subprocess.run(command, capture_output=True, text=True, check=True)
+            correct = json.loads(report.read_text(encoding='utf-8'))
+            correct['schema'] = 1
+            for trial in correct['scenarios']['discovery-dense-1']['observations']:
+                for phase in ('cold', 'warm'):
+                    trial[phase].pop('locations_sha256', None)
+            baseline.write_text(json.dumps(correct), encoding='utf-8')
+            subprocess.run([*command, '--compare', str(baseline)],
+                           capture_output=True, text=True, check=True)
+
     def test_compare_rejects_missing_scenarios_and_changed_later_trial(self):
         with tempfile.TemporaryDirectory() as root:
             baseline = Path(root) / 'baseline.json'

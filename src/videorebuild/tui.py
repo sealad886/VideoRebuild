@@ -54,6 +54,18 @@ def phase_lines(progress: dict, width: int) -> list[str]:
     return lines
 
 
+def message_lines(message: object, width: int, max_lines: int = 3) -> list[str]:
+    text = clean_text(message)
+    limit = max(1, width - 3)
+    lines = textwrap.wrap(text, limit, break_on_hyphens=False) or ['']
+    if len(lines) <= max_lines:
+        return lines
+    lines = lines[:max_lines]
+    suffix = ' ...'
+    lines[-1] = lines[-1][:max(1, limit - len(suffix))].rstrip() + suffix
+    return lines
+
+
 class Application:
     def __init__(self, screen, terminal, settings: Settings, *, watch: bool = False,
                  no_progress: bool = False):
@@ -318,8 +330,10 @@ class Application:
             if code is None:
                 continue
             if code:
-                errors.seek(0)
-                lines = errors.read(4096).decode(errors='replace').splitlines()
+                errors.seek(0, os.SEEK_END)
+                end = errors.tell()
+                errors.seek(max(0, end - 4096), os.SEEK_SET)
+                lines = errors.read().decode(errors='replace').splitlines()
                 reason = lines[-1] if lines else f'Worker exited with code {code}'
                 self.launch_errors[case] = worker.pid, clean_text(reason)
             errors.close()
@@ -403,7 +417,7 @@ class Application:
         self.write(4, shorten_path(case, width - 3))
         content = []
         if message or observed['error'] and not starting:
-            content.append(message or observed['error'])
+            content.extend(message_lines(message or observed['error'], width))
         if run and not starting:
             content.append('')
             content.append('Run plan')

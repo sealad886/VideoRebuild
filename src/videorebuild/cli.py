@@ -198,10 +198,13 @@ def _execute(args, feedback, argv: list[str]) -> int:
                     with open(os.devnull, 'wb') as discard:
                         os.dup2(discard.fileno(), 2)
                 feedback.batch = status.observe_batch
+                summary = None
                 for index, (_, step) in enumerate(steps):
                     if index:
                         status.step(index)
-                    summary = step()
+                    result = step()
+                    if index < len(steps) - 1 or args.command == 'report':
+                        summary = result
                 status.save(state='completed')
                 print(json.dumps(summary, indent=2))
                 print(f'Report: {case.root / "reports" / "index.html"}')

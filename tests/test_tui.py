@@ -249,6 +249,29 @@ class TerminalInterfaceTests(unittest.TestCase):
                           '\n'.join(app.screen.lines.values()))
             self.assertFalse(case.exists())
 
+    def test_reap_workers_reads_final_stderr_line(self):
+        app = self.app()
+        worker = SimpleNamespace(poll=lambda: 2, pid=123)
+        errors = tempfile.TemporaryFile()
+        errors.write(b'x' * 5000 + b'\nFinal traceback line')
+        app.workers['/case'] = worker, errors
+        app.reap_workers()
+        self.assertEqual(app.launch_errors['/case'], (123, 'Final traceback line'))
+
+    def test_watch_failure_message_is_wrapped_and_plan_remains_visible(self):
+        observed = self.progress_snapshot()
+        observed['run']['message'] = 'Failure reason ' + ('word ' * 40)
+        app = self.app(size=(24, 40))
+        app.draw_watch(observed)
+        text = '\n'.join(app.screen.lines.values())
+        for line in app.screen.lines.values():
+            self.assertLessEqual(len(line), 37)
+        self.assertIn('Failure reason', text)
+        self.assertIn(' ...', text)
+        self.assertIn('Run plan', text)
+        self.assertIn('[x] Index inputs', text)
+        self.assertIn(' >  Evaluate recordings', text)
+
     def test_display_removes_terminal_control_sequences(self):
         app = self.app()
         app.write(4, '/case\x1b[2J\nname')

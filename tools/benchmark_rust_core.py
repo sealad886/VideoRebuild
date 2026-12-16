@@ -221,6 +221,9 @@ def workload(name, root):
                     if phase == 'cold':
                         result[phase]['counters'] = {key: value for key, value in job['detail'].items()
                             if isinstance(value, (int, float, bool)) or key == 'discovery'}
+                        for path in [*job['detail'].get('outputs', []),
+                                     *(candidate['path'] for candidate in candidates)]:
+                            (case.root / path).unlink(missing_ok=True)
                 return dict(samples=1024, groups=8, media_bytes=sum(map(len, chunks)),
                             media_sha256=digest, candidate_count=1, **result)
         yield run
@@ -315,11 +318,15 @@ def child(args):
         observations=outputs)
 
 
-def correctness_receipt(name, trial):
+def correctness_receipt(name, trial, *, legacy_schema=False):
     if name.startswith('discovery-'):
-        return (trial['workers'], trial['source_bytes'],
-                tuple((trial[phase]['locations'], trial[phase]['locations_sha256'])
-                      for phase in ('cold', 'warm')))
+        phases = tuple(
+            (trial[phase]['locations'], trial[phase]['locations_sha256'])
+            if not legacy_schema and 'locations_sha256' in trial[phase]
+            else (trial[phase]['locations'],)
+            for phase in ('cold', 'warm')
+        )
+        return trial['workers'], trial['source_bytes'], phases
     if name == 'constraints':
         return (trial['groups'], trial['candidates'], trial['counters']['constraint_complete'],
                 trial['counters']['constraint_removed'])
@@ -338,15 +345,16 @@ def correctness_receipt(name, trial):
 
 def compare_scenarios(baseline, evidence):
     comparisons = {}
+    legacy_schema = baseline['schema'] != SCHEMA
     for name, after in evidence['scenarios'].items():
         before = baseline['scenarios'][name]
-        expected = correctness_receipt(name, after['observations'][0])
+        expected = correctness_receipt(name, after['observations'][0], legacy_schema=legacy_schema)
         for label, result in (('baseline', before), ('current', after)):
             trials = result['observations']
             if not trials or len(trials) != len(result['seconds']):
                 raise ValueError(f'{name}: incomplete {label} observations')
             for index, trial in enumerate(trials, start=1):
-                if correctness_receipt(name, trial) != expected:
+                if correctness_receipt(name, trial, legacy_schema=legacy_schema) != expected:
                     raise ValueError(f'{name}: output equivalence changed in {label} trial {index}')
         comparisons[name] = dict(equivalent=True)
         if baseline['schema'] == SCHEMA:

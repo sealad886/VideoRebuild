@@ -3,10 +3,11 @@ from pathlib import Path
 import sqlite3
 from datetime import datetime, timedelta
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
-from videorebuild.run_status import RunStatus
+from videorebuild.run_status import RunStatus, read_run_status
 from videorebuild.storage import Case
 from videorebuild.tui_model import Settings, build_arguments, snapshot
 
@@ -201,6 +202,21 @@ class TuiSnapshotTests(unittest.TestCase):
         self.assertFalse(observed['busy'])
         self.assertTrue(observed['progress'][0]['historical'])
         self.assertIsNone(observed['progress'][0]['eta_seconds'])
+
+    def test_run_status_accepts_concurrent_batch_updates(self):
+        with Case(self.case):
+            run = RunStatus(self.case, ['run', '--case', str(self.case)], ['Index inputs'])
+            threads = [threading.Thread(target=run.observe_batch,
+                                        args=(f'Batch {index}', 'running', f'Progress: Batch {index}'))
+                       for index in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+            run.save(state='completed')
+            saved = read_run_status(self.case)
+            self.assertEqual(len(saved['batches']), 8)
 
     def test_attempt_table_is_never_read(self):
         with Case(self.case) as case:

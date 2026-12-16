@@ -329,8 +329,10 @@ def _tier_eligible(movie, mapping, pool):
 
 
 def _search_scope(case: dict):
-    value: dict = getattr(case, '_search_tiers', {})
-    if value is not None and value['searched'] == [1]:
+    value = getattr(case, '_search_tiers', None)
+    if not isinstance(value, dict) or not value:
+        return None
+    if value is not None and value.get('searched') == [1]:
         value['second_tier_unsearched'] = case._candidate_tiers.has_recovered
     return value
 
