@@ -328,8 +328,8 @@ def _tier_eligible(movie, mapping, pool):
                for sid, offset, length in source_ranges(movie, mapping))
 
 
-def _search_scope(case):
-    value = getattr(case, '_search_tiers', None)
+def _search_scope(case: dict):
+    value: dict = getattr(case, '_search_tiers', {})
     if value is not None and value['searched'] == [1]:
         value['second_tier_unsearched'] = case._candidate_tiers.has_recovered
     return value
