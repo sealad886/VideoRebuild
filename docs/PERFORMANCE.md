@@ -1,7 +1,61 @@
 # Recovery performance audits
 
-The first assessment below ran on 1 November 2026. Later assessments appear in
-dated sections; each retains its own baseline and evidence limits.
+The dated audits below retain their original baselines, measurements, and
+evidence limits.
+
+## Run the current benchmarks
+
+Use the checkout's installed development environment. The public CLI workloads
+also require FFmpeg and ffprobe 8+ and FFmpeg's `libx264` encoder to generate the
+fixture. The component workloads can run without those external tools.
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/benchmark_performance.py --suite cli \
+  --trials 5 --output /tmp/videorebuild-cli.json
+PYTHONPATH=src .venv/bin/python tools/benchmark_performance.py --suite components \
+  --trials 5 --output /tmp/videorebuild-components.json
+PYTHONPATH=src .venv/bin/python tools/benchmark_rust_core.py \
+  --trials 5 --output /tmp/videorebuild-rust.json
+```
+
+With no workload selection, the performance script runs both suites. Either
+script accepts repeated `--scenario` options to select individual workloads.
+
+The CLI suite uses disposable synthetic cases. The strict and reconstruction-only
+`run` workloads include CLI startup, input scanning, recovery, and reporting.
+The serial and parallel deep recovery and retry workloads prepare their cases
+before timing `recover`. Both deep workloads index the same two synthetic
+images, then recover with one or two workers. The retry workload re-evaluates
+an unresolved recording. The receipt records the command options, trial
+outcomes, loaded native module hash, and FFmpeg and ffprobe identities. The
+component suite retains the six historical scenarios, including a
+packet-validation workload with stubbed external subprocesses.
+
+The Rust harness reports structural discovery with cold and warm application
+indexes. Its scattered workload also measures a completed case resume. Optional
+`--profile-dir` writes cProfile data from a separate pass. Reported peak RSS
+and I/O counters exclude the later allocation and profiling passes. Select
+`--scenario ffi-crossings` explicitly to measure native call overhead.
+
+Run both commands from the current checkout to compare the small-sample
+workload across two revisions. Point `PYTHONPATH` at the intended package for
+each run so both receipts use the same harness.
+
+```bash
+PYTHONPATH=/path/to/baseline/src .venv/bin/python tools/benchmark_rust_core.py \
+  --scenario samples-small --trials 5 --output /tmp/videorebuild-rust-baseline.json
+PYTHONPATH=src .venv/bin/python tools/benchmark_rust_core.py \
+  --scenario samples-small --trials 5 --output /tmp/videorebuild-rust-after.json \
+  --compare /tmp/videorebuild-rust-baseline.json
+```
+
+Legacy Rust receipts support comparison of available correctness observations.
+Regenerate the baseline to calculate speed and memory ratios.
+
+Run benchmarks serially on the same otherwise idle machine. Keep the workload
+selection, trial count, tooling, and host conditions consistent when comparing
+revisions. Synthetic results describe the measured fixtures. Real-image
+throughput, recovery yield, and media quality require separate evidence.
 
 ## Rust matching core — 2026-11-02
 
@@ -96,7 +150,10 @@ metadata have a cost; there is no across-the-board process-memory reduction.
 Support pruning's traced Python allocation peak falls sharply because its graph
 now lives in Rust; traced Python allocations exclude Rust and SQLite allocations.
 
-### Reproduction and evidence limits
+### Historical reproduction and evidence limits
+
+These commands record the invocation for the November 2 audit. Use the original
+harness from `90d9dff` to reproduce the dated receipts.
 
 ```bash
 PYTHONPATH=/path/to/archived-baseline/src .venv/bin/python tools/benchmark_rust_core.py \
@@ -191,7 +248,9 @@ Decode, source hashing and publication verification can dominate real workloads.
 Their required accuracy/integrity work was not removed. No dependency, schema,
 CLI recovery option, validation policy, version, or release contract changed.
 
-## Reproduce measurements
+## Reproduce the November 1 measurements
+
+Use the original harness from `ad5f0b6` for this historical comparison.
 
 The standard-library harness creates disposable cases outside the repository,
 checks fixture integrity outside timed regions, and records runtime identity,

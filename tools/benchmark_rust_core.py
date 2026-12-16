@@ -4,6 +4,7 @@
 Run with PYTHONPATH selecting the revision under test. Every scenario runs in
 its own child process; temporary source/case/output files are generated locally.
 Cold means a fresh application index, never a flushed operating-system cache.
+Scattered recovery also measures a completed case's artifact verification pass.
 No private recordings, active cases, decoding, or external volumes are used.
 """
 from __future__ import annotations
@@ -143,6 +144,8 @@ def workload(name, root):
         # inventory never treats it as evidence or includes it in byte totals.
         (root / '.DS_Store').write_bytes(b'Finder metadata')
         maximum = 252 if dense else 4
+        expected = [(maximum, sid, index * (8 if dense else 4096))
+                    for sid in rows for index in range(3969 if dense else 1024)]
         trial = 0
 
         def run():
@@ -158,19 +161,18 @@ def workload(name, root):
                             engine._anchor_locations, engine.Options(search_workers=workers),
                             Task()) as (db, stats):
                         locations = db.execute('SELECT length,sid,start FROM locations ORDER BY length,sid,start').fetchall()
-                        expected = [(maximum, sid, index * (8 if dense else 4096))
-                                    for sid in rows for index in range(3969 if dense else 1024)]
-                        if locations != expected:
-                            raise AssertionError('discovery changed exact structural posting set')
-                        location_digest = hashlib.sha256(b''.join(struct.pack('>QQQ', *location)
-                            for location in locations)).hexdigest()
-                        result[phase] = dict(seconds=time.perf_counter() - start,
-                            cpu_seconds=time.process_time() - cpu, locations=len(locations),
-                            locations_sha256=location_digest,
-                            counters={key: value for key, value in stats.items()
-                                      if key != 'discovery_index'})
-                if result['warm']['counters']['nal_checks']:
-                    raise AssertionError('warm coverage rescanned source bytes')
+                    seconds, cpu_seconds = time.perf_counter() - start, time.process_time() - cpu
+                    if locations != expected or stats['limited']:
+                        raise AssertionError('discovery changed exact structural posting set')
+                    if phase == 'cold' and stats['search_workers'] != workers:
+                        raise AssertionError('cold discovery did not use the requested workers')
+                    if phase == 'warm' and (stats['nal_checks'] or stats['discovery_sources_reused'] != len(rows)):
+                        raise AssertionError('warm discovery did not reuse all source coverage')
+                    location_digest = hashlib.sha256(b''.join(struct.pack('>QQQ', *location)
+                        for location in locations)).hexdigest()
+                    result[phase] = dict(seconds=seconds, cpu_seconds=cpu_seconds,
+                        locations=len(locations), locations_sha256=location_digest,
+                        counters={key: value for key, value in stats.items() if key != 'discovery_index'})
             return dict(workers=workers, source_bytes=len(raw) * len(rows), **result)
         yield run
         return
@@ -180,7 +182,7 @@ def workload(name, root):
 
         def run():
             pruned, stats = prune_domains(domains)
-            if pruned != domains:
+            if pruned != domains or not stats['constraint_complete'] or stats['constraint_removed'] != 0:
                 raise AssertionError('support pruning changed feasible symmetric domains')
             return dict(groups=20, candidates=2400, counters=stats)
         yield run
@@ -205,7 +207,7 @@ def workload(name, root):
                 scan_logical(case, case.register_source(header))
                 scan_logical(case, case.register_source(source))
                 result = {}
-                for phase in ('cold', 'warm'):
+                for phase in ('cold', 'completed_resume'):
                     start, cpu = time.perf_counter(), time.process_time()
                     engine.recover(case, engine.Options(reconstruct_only=True, deep=True))
                     result[phase] = dict(seconds=time.perf_counter() - start,
@@ -216,8 +218,9 @@ def workload(name, root):
                         raise AssertionError(f'scattered recovery changed candidate set: {job}')
                     if candidates[0]['media_sha256'] != digest:
                         raise AssertionError('scattered recovery changed encoded bytes')
-                    result[phase]['counters'] = {key: value for key, value in job['detail'].items()
-                        if isinstance(value, (int, float, bool)) or key == 'discovery'}
+                    if phase == 'cold':
+                        result[phase]['counters'] = {key: value for key, value in job['detail'].items()
+                            if isinstance(value, (int, float, bool)) or key == 'discovery'}
                 return dict(samples=1024, groups=8, media_bytes=sum(map(len, chunks)),
                             media_sha256=digest, candidate_count=1, **result)
         yield run
@@ -274,6 +277,7 @@ SCENARIOS = ('samples-small', 'samples-large', 'discovery-dense-1',
              'discovery-dense-2', 'discovery-dense-4', 'discovery-sparse-1',
              'discovery-sparse-2', 'discovery-sparse-4', 'constraints',
              'reconstruct', 'whole-operation', 'scattered-operation')
+SCHEMA = 2
 
 
 def child(args):
@@ -286,6 +290,7 @@ def child(args):
                 outputs.append(run())
                 timings.append(time.perf_counter() - start)
                 cpus.append(time.process_time() - cpu)
+            usage = resource.getrusage(resource.RUSAGE_SELF)
             # Separate allocation run: tracemalloc overhead never enters timing.
             tracemalloc.start()
             run()
@@ -296,7 +301,6 @@ def child(args):
                 profiler = cProfile.Profile()
                 profiler.runcall(run)
                 profiler.dump_stats(args.profile_dir / f'{args.worker}.prof')
-            usage = resource.getrusage(resource.RUSAGE_SELF)
     # Student t approximation, two-sided 95%, df=trials-1 (large df -> 1.96).
     t95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
            6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}.get(args.trials - 1, 1.96)
@@ -311,6 +315,47 @@ def child(args):
         observations=outputs)
 
 
+def correctness_receipt(name, trial):
+    if name.startswith('discovery-'):
+        return (trial['workers'], trial['source_bytes'],
+                tuple((trial[phase]['locations'], trial[phase]['locations_sha256'])
+                      for phase in ('cold', 'warm')))
+    if name == 'constraints':
+        return (trial['groups'], trial['candidates'], trial['counters']['constraint_complete'],
+                trial['counters']['constraint_removed'])
+    if name == 'ffi-crossings':
+        return (trial['samples'], trial['input_bytes'], trial['crossings'],
+                trial['batch_includes_metadata_transfer'])
+    if name.startswith('samples-'):
+        return trial['samples'], trial['input_bytes']
+    media = trial['samples'], trial['media_bytes'], trial['media_sha256']
+    if name == 'scattered-operation':
+        return (*media, trial['candidate_count'], trial['groups'])
+    if name == 'whole-operation':
+        return (*media, trial['candidate_count'])
+    return media
+
+
+def compare_scenarios(baseline, evidence):
+    comparisons = {}
+    for name, after in evidence['scenarios'].items():
+        before = baseline['scenarios'][name]
+        expected = correctness_receipt(name, after['observations'][0])
+        for label, result in (('baseline', before), ('current', after)):
+            trials = result['observations']
+            if not trials or len(trials) != len(result['seconds']):
+                raise ValueError(f'{name}: incomplete {label} observations')
+            for index, trial in enumerate(trials, start=1):
+                if correctness_receipt(name, trial) != expected:
+                    raise ValueError(f'{name}: output equivalence changed in {label} trial {index}')
+        comparisons[name] = dict(equivalent=True)
+        if baseline['schema'] == SCHEMA:
+            comparisons[name].update(speedup=before['median_seconds'] / after['median_seconds'],
+                rss_ratio=after['peak_rss_bytes'] / before['peak_rss_bytes'],
+                traced_allocation_ratio=after['peak_python_traced_bytes'] / before['peak_python_traced_bytes'])
+    return comparisons
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scenario', action='append', choices=SCENARIOS + ('ffi-crossings',))
@@ -318,7 +363,7 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--profile-dir', type=Path)
     parser.add_argument('--compare', type=Path,
-                        help='Check output-set equivalence and report ratios against prior JSON')
+                        help='Verify all trial receipts for the same scenarios and compare compatible measurements')
     parser.add_argument('--worker', choices=SCENARIOS + ('ffi-crossings',), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.trials < 1:
@@ -326,14 +371,27 @@ def main():
     if args.worker:
         print(json.dumps(child(args)))
         return 0
+    names = tuple(dict.fromkeys(args.scenario or SCENARIOS))
+    baseline = None
+    if args.compare:
+        if args.output and args.output.resolve() == args.compare.resolve():
+            parser.error('--output must differ from --compare')
+        try:
+            baseline = json.loads(args.compare.read_text(encoding='utf-8'))
+            if baseline['schema'] not in (1, SCHEMA):
+                raise ValueError('unsupported benchmark report schema')
+            if set(baseline['scenarios']) != set(names):
+                raise ValueError('baseline and selected scenarios must match exactly')
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            parser.error(f'--compare: {exc}')
     modules = Path(videorebuild.__file__).resolve().parent
-    evidence = dict(schema=1, python=sys.version, platform=platform.platform(),
+    evidence = dict(schema=SCHEMA, python=sys.version, platform=platform.platform(),
         version=videorebuild.__version__, scope='synthetic; cold application indexes, warm OS caches',
         source_sha256={str(path.relative_to(modules)): hashlib.sha256(path.read_bytes()).hexdigest()
                        for path in sorted(modules.rglob('*'))
                        if path.is_file() and path.suffix in {'.py', '.so'} and path.name != '.DS_Store'},
         scenarios={})
-    for name in dict.fromkeys(args.scenario or SCENARIOS):
+    for name in names:
         command = [sys.executable, str(Path(__file__).resolve()), '--worker', name,
                    '--trials', str(args.trials)]
         if args.profile_dir:
@@ -344,33 +402,15 @@ def main():
             result.check_returncode()
         evidence['scenarios'][name] = json.loads(result.stdout)
         print(f'{name}: {evidence["scenarios"][name]["median_seconds"]:.6f}s', file=sys.stderr)
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(evidence, indent=2) + '\n', encoding='utf-8')
-    rendered = json.dumps(evidence, indent=2) + '\n'
-    if args.compare:
-        baseline = json.loads(args.compare.read_text(encoding='utf-8'))
-        comparisons = {}
-        for name, after in evidence['scenarios'].items():
-            if name not in baseline['scenarios']:
-                continue
-            before = baseline['scenarios'][name]
-            old, new = before['observations'][0], after['observations'][0]
-            for key in ('samples', 'media_bytes', 'media_sha256', 'candidate_count', 'source_bytes'):
-                if old.get(key) != new.get(key):
-                    raise AssertionError(f'{name}: output equivalence changed for {key}')
-            for phase in ('cold', 'warm'):
-                if phase in old:
-                    for key in ('locations', 'locations_sha256'):
-                        if old[phase].get(key) != new[phase].get(key):
-                            raise AssertionError(f'{name}: exact {phase} posting-set equivalence changed')
-            comparisons[name] = dict(equivalent=True,
-                speedup=before['median_seconds'] / after['median_seconds'],
-                rss_ratio=after['peak_rss_bytes'] / before['peak_rss_bytes'],
-                traced_allocation_ratio=after['peak_python_traced_bytes'] / before['peak_python_traced_bytes'])
-        evidence['comparison'] = comparisons
+    if baseline is not None:
+        try:
+            evidence['comparison'] = compare_scenarios(baseline, evidence)
+        except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+            parser.error(f'--compare: {exc}')
         evidence['compared_with'] = str(args.compare)
-        rendered = json.dumps(evidence, indent=2) + '\n'
+        if baseline['schema'] != SCHEMA:
+            evidence['comparison_measurements'] = 'Legacy schema. Regenerate the baseline to compare measurements.'
+    rendered = json.dumps(evidence, indent=2) + '\n'
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered, encoding='utf-8')
